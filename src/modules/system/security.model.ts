@@ -1,6 +1,7 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
 const THIRTY_DAYS_IN_SECONDS = 30 * 24 * 60 * 60; // 30 days (2,592,000 seconds)
+const FIFTEEN_DAYS_IN_SECONDS = 15 * 24 * 60 * 60; // 15 days (1,296,000 seconds)
 
 export interface ISecurityLog extends Document {
   incidentType: string;
@@ -63,7 +64,7 @@ const visitorLogSchema = new Schema<IVisitorLog>({
   userAgent: { type: String, default: 'Unknown' },
   storeName: { type: String },
   ownerName: { type: String },
-  accessedAt: { type: Date, default: Date.now, expires: THIRTY_DAYS_IN_SECONDS }
+  accessedAt: { type: Date, default: Date.now, expires: FIFTEEN_DAYS_IN_SECONDS }
 });
 
 export const VisitorLog = mongoose.model<IVisitorLog>('VisitorLog', visitorLogSchema);

@@ -2,7 +2,6 @@ import { Types } from 'mongoose';
 import { Tenant } from '../tenant/tenant.model';
 import { Product } from '../product/product.model';
 import {
-  AnalyticsEvent,
   ProductDailyAnalytics,
   StoreDailyAnalytics,
 } from './analytics.model';
@@ -150,7 +149,8 @@ const trackEvents = async (
     validProductMap = new Set(validProducts.map((p) => p._id.toString()));
   }
 
-  const eventDocs: any[] = [];
+  let processedCount = 0;
+  let hasVisitEvent = false;
   const productDeltas: Record<string, { impressions: number; clicks: number }> = {};
   const productDailyDeltas: Record<string, { impressions: number; clicks: number }> = {};
   const storeDailyDeltas: Record<string, { impressions: number; clicks: number; visits: number }> = {};
@@ -177,19 +177,10 @@ const trackEvents = async (
       continue;
     }
 
-    eventDocs.push({
-      eventType,
-      tenantId: tenantObjectId,
-      productId: productObjectId,
-      sessionId: cleanSessionId,
-      visitorId: cleanVisitorId,
-      sourcePage: (item.sourcePage || '/').slice(0, 255),
-      sourceSection: (item.sourceSection || 'general').slice(0, 100),
-      timestamp: isNaN(eventDate.getTime()) ? now : eventDate,
-      dateStr: eventDateStr,
-      ipAddress: meta.ipAddress || '',
-      userAgent: (meta.userAgent || '').slice(0, 500),
-    });
+    processedCount += 1;
+    if (eventType === 'store_visit') {
+      hasVisitEvent = true;
+    }
 
     // Aggregate deltas for atomic batch updates
     if (productObjectId) {
@@ -223,12 +214,7 @@ const trackEvents = async (
     }
   }
 
-  // 1. Insert granular events
-  if (eventDocs.length > 0) {
-    await AnalyticsEvent.insertMany(eventDocs, { ordered: false }).catch(() => {});
-  }
-
-  // 2. Increment lifetime counters on Product models (enables instant sorting in products table)
+  // 1. Increment lifetime counters on Product models (enables instant sorting in products table)
   const productBulkOps = Object.entries(productDeltas).map(([pid, delta]) => ({
     updateOne: {
       filter: { _id: new Types.ObjectId(pid), tenantId: tenantObjectId },
@@ -279,8 +265,9 @@ const trackEvents = async (
         visits: delta.visits,
       },
     };
-    if (cleanVisitorId) {
-      updateObj.$addToSet = { uniqueVisitors: cleanVisitorId };
+    const uniqueId = cleanVisitorId || (cleanSessionId !== 'unknown_session' ? cleanSessionId : null);
+    if (uniqueId) {
+      updateObj.$addToSet = { uniqueVisitors: uniqueId };
     }
     return {
       updateOne: {
@@ -297,9 +284,8 @@ const trackEvents = async (
     await StoreDailyAnalytics.bulkWrite(storeDailyBulkOps, { ordered: false }).catch(() => {});
   }
 
-  // 5. If store_visit event present, also write to legacy StoreVisit model for backward compatibility
-  const visitEvents = eventDocs.filter((e) => e.eventType === 'store_visit');
-  if (visitEvents.length > 0) {
+  // 4. If store_visit event present, also write to legacy StoreVisit model for backward compatibility
+  if (hasVisitEvent) {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
@@ -316,7 +302,7 @@ const trackEvents = async (
     }
   }
 
-  return { processed: eventDocs.length, success: true };
+  return { processed: processedCount, success: true };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -363,17 +349,18 @@ const getMerchantOverview = async (tenantId: string, query: any) => {
   const totalProductImpressions = currentDailyStats[0]?.totalImpressions || 0;
   const totalProductClicks = currentDailyStats[0]?.totalClicks || 0;
 
-  // Unique Visitors: count distinct visitorId or sessionId from AnalyticsEvent or StoreVisit
-  const uniqueVisitorsResult = await AnalyticsEvent.aggregate([
+  // Unique Visitors: count distinct visitorId/sessionId directly from StoreDailyAnalytics
+  const uniqueVisitorsResult = await StoreDailyAnalytics.aggregate([
     {
       $match: {
         tenantId: tenantObjectId,
-        createdAt: { $gte: startDate, $lte: endDate },
+        dateStr: { $gte: startStr, $lte: endStr },
       },
     },
+    { $unwind: '$uniqueVisitors' },
     {
       $group: {
-        _id: { $ifNull: ['$visitorId', '$sessionId'] },
+        _id: '$uniqueVisitors',
       },
     },
     {

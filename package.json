@@ -11,6 +11,7 @@
     "lint": "tsc --noEmit",
     "lint:fix": "npm run lint",
     "backup:sync": "tsx src/scripts/runBackupNow.ts",
+    "analytics:migrate": "tsx src/scripts/migrateAnalyticsEvents.ts",
     "prettier": "prettier --ignore-path .gitignore --write \"./src/**/*.+(js|ts|json)\"",
     "prettier:fix": "prettier --write src"
   },

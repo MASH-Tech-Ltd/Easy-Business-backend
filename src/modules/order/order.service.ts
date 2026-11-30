@@ -512,6 +512,11 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
     throw new CustomError(400, 'Status cannot be changed manually after the order has been forwarded to a courier.');
   }
 
+  // Prevent reverting any non-pending order back to pending
+  if (payload.status === 'pending' && order.status !== 'pending') {
+    throw new CustomError(400, 'Order status cannot be reverted back to pending once changed.');
+  }
+
   const oldStatus = order.status;
   const newStatus = payload.status || oldStatus;
   
@@ -655,6 +660,13 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
 };
 
 const deleteOrder = async (id: string, tenantId: string) => {
+  const order = await Order.findOne({ _id: id, tenantId });
+  if (!order) {
+    throw new CustomError(404, 'Order not found');
+  }
+  if (order.status !== 'pending') {
+    throw new CustomError(400, 'Only pending orders can be deleted.');
+  }
   const result = await Order.findOneAndDelete({ _id: id, tenantId });
   return result;
 };
