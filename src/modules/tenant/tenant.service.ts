@@ -152,7 +152,11 @@ const getAllTenants = async (
   ]);
 
   const tenantIds = data.map((t) => t._id);
-  const [subscriptions, productCounts, categoryCounts] = await Promise.all([
+  const ownerIds = data
+    .map((t: any) => (t.ownerId?._id ? t.ownerId._id : t.ownerId))
+    .filter(Boolean);
+
+  const [subscriptions, productCounts, categoryCounts, ownerFcmDocs] = await Promise.all([
     Subscription.find({
       tenantId: { $in: tenantIds }
     }).sort({ createdAt: -1 }).populate('packageId').lean(),
@@ -163,8 +167,16 @@ const getAllTenants = async (
     Category.aggregate([
       { $match: { tenantId: { $in: tenantIds } } },
       { $group: { _id: '$tenantId', count: { $sum: 1 } } }
-    ])
+    ]),
+    ownerIds.length > 0
+      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens').lean()
+      : Promise.resolve([])
   ]);
+
+  const fcmCountMap = new Map<string, number>();
+  ownerFcmDocs.forEach((u: any) => {
+    fcmCountMap.set(u._id.toString(), Array.isArray(u.fcmTokens) ? u.fcmTokens.length : 0);
+  });
 
   const productMap = new Map<string, number>();
   productCounts.forEach((p) => productMap.set(p._id.toString(), p.count));
@@ -191,12 +203,18 @@ const getAllTenants = async (
     const isRenewed = Boolean(currentSub && futureSub);
     const extendedEndDate = futureSub ? futureSub.endDate : sub?.endDate;
 
+    const ownerIdStr = (tenant as any).ownerId?._id
+      ? (tenant as any).ownerId._id.toString()
+      : (tenant as any).ownerId?.toString();
+
     return {
       ...tenant,
       isOnline: tenant.isOnline !== false,
       isOnlineByAdmin: tenant.isOnlineByAdmin !== false,
       totalProducts: productMap.get(tIdStr) || 0,
       totalCategories: categoryMap.get(tIdStr) || 0,
+      fcmTokenCount: ownerIdStr ? (fcmCountMap.get(ownerIdStr) || 0) : 0,
+      maxFcmTokens: 2,
       package: sub && sub.packageId ? sub.packageId : null,
       subscription: sub ? {
         _id: sub._id,
