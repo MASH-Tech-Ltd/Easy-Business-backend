@@ -289,6 +289,12 @@ export interface IGlobalSettings extends Document {
   };
   demoVideosMasterEnabled?: boolean;
   demoVideos?: IDemoVideoItem[];
+  fcmSettings?: {
+    enabled: boolean;
+    enabledForAdmin: boolean;
+    enabledForMerchant: boolean;
+    enabledTypes: Record<string, boolean>;
+  };
   affiliateSettings: {
     programEnabled: boolean;
     allowAffiliateRegistration: boolean;
@@ -398,6 +404,41 @@ const globalSettingsSchema = new Schema<IGlobalSettings>(
         },
       ],
       default: DEFAULT_DEMO_VIDEOS,
+    },
+    fcmSettings: {
+      enabled: { type: Boolean, default: true },
+      enabledForAdmin: { type: Boolean, default: true },
+      enabledForMerchant: { type: Boolean, default: true },
+      enabledTypes: {
+        type: Object,
+        default: {
+          NEW_ORDER: true,
+          TICKET_CREATED: true,
+          TICKET_STATUS: true,
+          PAYMENT_SUBMITTED: true,
+          PAYMENT_VERIFIED: true,
+          PAYMENT_REJECTED: true,
+          SUBSCRIPTION_REQUESTED: true,
+          SUBSCRIPTION_PENDING: true,
+          SUBSCRIPTION_APPROVED: true,
+          SUBSCRIPTION_REJECTED: true,
+          SUBSCRIPTION_EXPIRING_SOON: true,
+          ADDON_REQUESTED: true,
+          ADDON_APPROVED: true,
+          ADDON_REJECTED: true,
+          ADDON_DEACTIVATED: true,
+          ADDON_REACTIVATED: true,
+          ADDON_LIMIT_EXTENDED: true,
+          ADDON_TERMINATED: true,
+          AFFILIATE_REGISTERED: true,
+          AFFILIATE_WITHDRAWAL_REQUEST: true,
+          AFFILIATE_COMMISSION: true,
+          AFFILIATE_REFERRAL: true,
+          REFERRAL_REWARD: true,
+          REFERRAL_REWARD_UNLOCKED: true,
+          WELCOME: true,
+        },
+      },
     },
     affiliateSettings: {
       programEnabled: { type: Boolean, default: true },

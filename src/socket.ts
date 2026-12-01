@@ -141,12 +141,17 @@ export const getIO = (): Server => {
   return io;
 };
 
-/** Returns true if the merchant currently has at least one active Socket.io connection. */
-export const isMerchantOnline = (tenantId?: string | null, adminUserId?: string | null): boolean => {
+/** Returns true if a user currently has at least one active Socket.io connection. */
+export const isUserOnline = (userId?: string | null, tenantId?: string | null): boolean => {
   if (!io) return false;
   const rooms = io.sockets?.adapter?.rooms;
   if (!rooms) return false;
+  if (userId && (rooms.get(`user_${userId}`)?.size || 0) > 0) return true;
   if (tenantId && (rooms.get(`tenant_${tenantId}`)?.size || 0) > 0) return true;
-  if (adminUserId && (rooms.get(`user_${adminUserId}`)?.size || 0) > 0) return true;
   return false;
+};
+
+/** Returns true if the merchant currently has at least one active Socket.io connection. */
+export const isMerchantOnline = (tenantId?: string | null, adminUserId?: string | null): boolean => {
+  return isUserOnline(adminUserId, tenantId);
 };

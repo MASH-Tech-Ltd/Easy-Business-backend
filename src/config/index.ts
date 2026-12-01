@@ -136,6 +136,17 @@ const config = {
     senderId: process.env.BULKSMSBD_SENDER_ID?.trim() || '8809617629188',
     baseUrl: 'http://bulksmsbd.net/api',
   },
+
+  // Firebase Cloud Messaging (FCM) — server-side only
+  firebase: {
+    serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || '',
+    serviceAccountPath: process.env.FIREBASE_SERVICE_ACCOUNT_PATH?.trim() || '',
+    projectId: process.env.FIREBASE_PROJECT_ID?.trim() || '',
+    clientEmail: process.env.FIREBASE_CLIENT_EMAIL?.trim() || '',
+    privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n').trim() || '',
+    adminDashboardUrl: process.env.ADMIN_DASHBOARD_URL?.trim() || '',
+    merchantDashboardUrl: process.env.MERCHANT_DASHBOARD_URL?.trim() || '',
+  },
 } as const;
 
 export type Config = typeof config;

@@ -27,5 +27,6 @@ export interface IUser extends Document {
   twoFactorSecret?: string;
   twoFactorTempSecret?: string;
   twoFactorRecoveryCodes?: string[];
+  fcmTokens?: string[];
   code?: string;
 }

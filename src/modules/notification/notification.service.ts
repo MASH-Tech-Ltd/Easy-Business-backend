@@ -1,5 +1,7 @@
 import { Notification } from './notification.model';
 import { Types } from 'mongoose';
+import { getIO, isUserOnline } from '../../socket';
+import { fcmService } from './fcm.service';
 
 export const notificationService = {
   async createNotification(
@@ -19,12 +21,37 @@ export const notificationService = {
       relatedEntityId: relatedEntityId as Types.ObjectId,
     });
 
-    // Emit event to recipient's room
-    try {
-      const io = require('../../socket').getIO();
-      io.to(`user_${recipientId.toString()}`).emit('new_notification', notification);
-    } catch (error) {
-      console.error('Failed to emit notification socket event:', error);
+    const recipientIdStr = recipientId.toString();
+    const tenantIdStr = tenantId ? tenantId.toString() : null;
+
+    // Route real-time delivery: online -> Socket.io, offline -> FCM push notification
+    const online = isUserOnline(recipientIdStr, tenantIdStr);
+    if (online) {
+      try {
+        const io = getIO();
+        io.to(`user_${recipientIdStr}`).emit('new_notification', notification);
+      } catch (error) {
+        console.error('Failed to emit notification socket event:', error);
+      }
+    } else {
+      fcmService
+        .sendPushToUser({
+          userId: recipientIdStr,
+          type,
+          title,
+          message,
+          notificationId: notification._id.toString(),
+          relatedEntityId: relatedEntityId ? relatedEntityId.toString() : undefined,
+          tenantId: tenantIdStr || undefined,
+        })
+        .then((res) => {
+          if (res?.skipped) {
+            console.log(`[FCM] Skipped push for user ${recipientIdStr} (${type}): ${res.reason}`);
+          }
+        })
+        .catch((error) => {
+          console.error('[FCM] Push delivery error:', error);
+        });
     }
 
     return notification;

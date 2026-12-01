@@ -178,6 +178,36 @@ const updateGlobalSettings = asyncHandler(
       });
     }
 
+    if (payload.fcmSettings !== undefined) {
+      const currentFcm = (settings as any).fcmSettings
+        ? (settings as any).fcmSettings.toObject
+          ? (settings as any).fcmSettings.toObject()
+          : (settings as any).fcmSettings
+        : {};
+      const nextFcm = {
+        enabled:
+          payload.fcmSettings.enabled !== undefined
+            ? Boolean(payload.fcmSettings.enabled)
+            : (currentFcm.enabled ?? true),
+        enabledForAdmin:
+          payload.fcmSettings.enabledForAdmin !== undefined
+            ? Boolean(payload.fcmSettings.enabledForAdmin)
+            : (currentFcm.enabledForAdmin ?? true),
+        enabledForMerchant:
+          payload.fcmSettings.enabledForMerchant !== undefined
+            ? Boolean(payload.fcmSettings.enabledForMerchant)
+            : (currentFcm.enabledForMerchant ?? true),
+        enabledTypes: {
+          ...(currentFcm.enabledTypes || {}),
+          ...(payload.fcmSettings.enabledTypes && typeof payload.fcmSettings.enabledTypes === 'object'
+            ? payload.fcmSettings.enabledTypes
+            : {}),
+        },
+      };
+      (settings as any).fcmSettings = nextFcm;
+      settings.markModified('fcmSettings');
+    }
+
     await settings.save();
     ApiResponse.sendSuccess(
       res,

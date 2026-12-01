@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { notificationService } from './notification.service';
 import { SmsService } from './sms.service';
+import { fcmService } from './fcm.service';
 
 export const getMyNotifications = async (req: Request, res: Response) => {
   try {
@@ -104,6 +105,53 @@ export const resendSms = async (req: Request, res: Response) => {
     const adminUserId = String((req as any).user._id);
     const data = await SmsService.resendSmsLog(String(req.params.id), adminUserId);
     res.status(200).json({ success: true, data });
+  } catch (error: any) {
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+export const registerFcmToken = async (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).user._id);
+    const { token } = req.body || {};
+    const data = await fcmService.registerFcmToken(userId, token);
+    res.status(200).json({ success: true, message: 'FCM token registered', data });
+  } catch (error: any) {
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+export const removeFcmToken = async (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).user._id);
+    const token = (req.body?.token || req.query?.token) as string | undefined;
+    const data = await fcmService.removeFcmToken(userId, token);
+    res.status(200).json({ success: true, message: 'FCM token removed', data });
+  } catch (error: any) {
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+export const getFcmStatus = async (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).user._id);
+    const data = await fcmService.getFcmStatus(userId);
+    res.status(200).json({ success: true, data });
+  } catch (error: any) {
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+export const sendTestFcm = async (req: Request, res: Response) => {
+  try {
+    const userId = String((req as any).user._id);
+    const result = await fcmService.sendPushToUser({
+      userId,
+      type: 'TEST_NOTIFICATION',
+      title: 'Test Push Notification',
+      message: 'FCM push notifications are working properly.',
+    });
+    res.status(200).json({ success: true, data: result });
   } catch (error: any) {
     res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }

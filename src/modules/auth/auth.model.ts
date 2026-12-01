@@ -30,7 +30,8 @@ const userSchema = new Schema<IUser>(
     twoFactorEnabled: { type: Boolean, default: false },
     twoFactorSecret: { type: String, select: false },
     twoFactorTempSecret: { type: String, select: false },
-    twoFactorRecoveryCodes: [{ type: String, select: false }]
+    twoFactorRecoveryCodes: [{ type: String, select: false }],
+    fcmTokens: { type: [String], default: [], select: false }
   },
   {
     timestamps: true,
