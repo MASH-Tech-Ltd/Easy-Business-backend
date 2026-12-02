@@ -12,6 +12,7 @@ const tenantSchema = new Schema<ITenant>(
     status: { type: String, enum: ['active', 'inactive', 'suspended', 'pending', 'banned'], default: 'pending' },
     isOnline: { type: Boolean, default: true },
     isOnlineByAdmin: { type: Boolean, default: true },
+    isPlatformDemo: { type: Boolean, default: false },
     domainStatus: { type: String, enum: ['pending', 'active', 'failed'], default: 'pending' },
     sslValidationRecords: [{ type: Schema.Types.Mixed }],
     contactEmail: { type: String },

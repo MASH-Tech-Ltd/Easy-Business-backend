@@ -11,6 +11,7 @@ import { PlatformPaymentSubmission } from '../billing/billing.model';
 import { ReferralService } from '../referral/referral.service';
 import { AffiliateCommissionService } from '../affiliate/services/commission.service';
 import { PlatformCapiService, PlatformTrackingUserContext } from '../analytics/platformCapi.service';
+import { ResourceAddonPurchase } from '../resource/resource.model';
 
 
 const notifySubscriptionUpdate = async (tenantId?: string) => {
@@ -1154,14 +1155,18 @@ const getAllAddonRequests = async (query: any): Promise<{ data: any[]; meta: any
   const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
   const { search, status, sortBy } = query || {};
 
-  const subscriptions = await Subscription.find({
-    'purchasedAddons': { $exists: true, $not: { $size: 0 } }
-  })
-    .populate('tenantId', 'name domain slug customDomain domainStatus')
-    .populate('purchasedAddons.addonId', '-createdAt -updatedAt -__v')
-    .lean();
-    
-  const payments = await PlatformPaymentSubmission.find({ purpose: 'addon' }).sort({ createdAt: -1 }).lean();
+  const [subscriptions, resourcePurchases, payments] = await Promise.all([
+    Subscription.find({
+      'purchasedAddons': { $exists: true, $not: { $size: 0 } }
+    })
+      .populate('tenantId', 'name domain slug customDomain domainStatus isPlatformDemo')
+      .populate('purchasedAddons.addonId', '-createdAt -updatedAt -__v')
+      .lean(),
+    ResourceAddonPurchase.find()
+      .populate('tenantId', 'name domain slug customDomain domainStatus isPlatformDemo')
+      .lean(),
+    PlatformPaymentSubmission.find({ purpose: 'addon' }).sort({ createdAt: -1 }).lean(),
+  ]);
     
   let allAddons: any[] = [];
   
@@ -1220,6 +1225,53 @@ const getAllAddonRequests = async (query: any): Promise<{ data: any[]; meta: any
     });
   });
 
+  // Include Resource & Bandwidth add-on purchases
+  resourcePurchases.forEach((rp: any) => {
+    const paymentSub =
+      payments.find((p: any) => p._id?.toString() === rp.paymentSubmissionId?.toString()) ||
+      payments.find((p: any) => p.resourceAddonPurchaseId?.toString() === rp._id?.toString()) ||
+      null;
+
+    const totalBytes = Number(rp.quantityBytes || 0) * Math.max(1, Number(rp.quantity || 1));
+    const limitMb = totalBytes > 0 ? Math.round((totalBytes / (1024 * 1024)) * 100) / 100 : 0;
+    const mappedStatus = rp.status === 'refunded' ? 'terminated' : rp.status;
+
+    allAddons.push({
+      isResourceAddon: true,
+      resourcePurchaseId: rp._id,
+      resourceCategory: rp.category,
+      subscriptionId: rp._id,
+      tenant: rp.tenantId,
+      addonId: rp._id,
+      addonDetails: {
+        _id: rp.addonId,
+        name: `${rp.snapshot?.name || 'Resource Add-on'}${Number(rp.quantity || 1) > 1 ? ` x${rp.quantity}` : ''}`,
+        price: rp.totalPrice || 0,
+        category: rp.category,
+        billingCycle: rp.snapshot?.durationType || 'monthly',
+      },
+      limit: limitMb,
+      limitUnit: 'MB',
+      totalBytes,
+      used: 0,
+      status: mappedStatus,
+      requestedAt: rp.createdAt || new Date(),
+      expiresAt: rp.expiresAt || null,
+      paymentStatus: paymentSub?.status || 'none',
+      paymentInfo: paymentSub
+        ? {
+            _id: paymentSub._id,
+            transactionId: paymentSub.transactionId,
+            provider: paymentSub.provider,
+            senderNumber: paymentSub.senderNumber,
+            amount: paymentSub.amount,
+            status: paymentSub.status,
+            createdAt: paymentSub.createdAt,
+          }
+        : null,
+    });
+  });
+
   const stats = {
     totalActive: allAddons.filter(a => a.status === 'active').length,
     totalPending: allAddons.filter(a => a.status === 'pending').length,
@@ -1227,7 +1279,7 @@ const getAllAddonRequests = async (query: any): Promise<{ data: any[]; meta: any
     totalTerminated: allAddons.filter(a => a.status === 'terminated').length,
     totalRejected: allAddons.filter(a => a.status === 'rejected').length,
     totalRevenue: allAddons
-      .filter(a => a.status !== 'pending' && a.status !== 'rejected')
+      .filter(a => !a.tenant?.isPlatformDemo && a.status !== 'pending' && a.status !== 'rejected')
       .reduce((sum, a) => sum + (a.addonDetails?.price || 0), 0)
   };
 

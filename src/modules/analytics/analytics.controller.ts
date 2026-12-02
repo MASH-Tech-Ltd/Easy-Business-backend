@@ -579,7 +579,7 @@ const getSuperAdminStats = asyncHandler(async (req: Request, res: Response) => {
   // Fetch ALL subscriptions for history and sales calculations
   const allSubscriptions = await Subscription.find({})
     .populate("packageId")
-    .populate("tenantId", "name")
+    .populate("tenantId", "name isPlatformDemo")
     .populate("purchasedAddons.addonId", "name price slug");
 
   const isFreeCreditAddon = (pa: any, sub: any): boolean => {
@@ -608,6 +608,7 @@ const getSuperAdminStats = asyncHandler(async (req: Request, res: Response) => {
 
   const activePackages = activeSubscriptions.length;
   const monthlyMRR = activeSubscriptions.reduce((acc: number, sub: any) => {
+    if (sub.tenantId?.isPlatformDemo) return acc;
     let addonTotal = 0;
     if (!sub.isTrial && sub.purchasedAddons && sub.purchasedAddons.length > 0) {
       sub.purchasedAddons.forEach((pa: any) => {
@@ -657,7 +658,8 @@ const getSuperAdminStats = asyncHandler(async (req: Request, res: Response) => {
         packagePrice = sub.paidAmount ?? sub.packageId?.price ?? 0;
       }
 
-      const price = sub.isTrial || sub.status === "cancelled" ? 0 : (packagePrice + addonPrice);
+      const isDemoTenant = Boolean(sub.tenantId?.isPlatformDemo);
+      const price = isDemoTenant || sub.isTrial || sub.status === "cancelled" ? 0 : (packagePrice + addonPrice);
       const subDate = new Date(sub.createdAt);
 
       totalSales += price;

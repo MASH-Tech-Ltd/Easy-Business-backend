@@ -229,13 +229,14 @@ const getAllPaymentSubmissions = async (query: any = {}) => {
   }
 
   const [allSubmissions, data, total] = await Promise.all([
-    PlatformPaymentSubmission.find().populate('tenantId', 'name domain slug').lean(),
+    PlatformPaymentSubmission.find().populate('tenantId', 'name domain slug isPlatformDemo').lean(),
     PlatformPaymentSubmission.find(filter)
       .populate({
         path: 'tenantId',
-        select: 'name domain slug customDomain domainStatus contactEmail ownerId',
+        select: 'name domain slug customDomain domainStatus contactEmail ownerId isPlatformDemo',
         populate: { path: 'ownerId', select: 'name email phone' },
       })
+      .populate('resourceAddonPurchaseId', 'category quantity quantityBytes totalPrice status snapshot')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -259,7 +260,8 @@ const getAllPaymentSubmissions = async (query: any = {}) => {
   let filteredPendingRevenue = 0;
 
   allSubmissions.forEach((p: any) => {
-    const amt = Number(p.amount || 0);
+    const isDemoStore = Boolean(p.tenantId?.isPlatformDemo);
+    const amt = isDemoStore ? 0 : Number(p.amount || 0);
     const pDate = new Date(p.createdAt);
 
     if (p.status === 'approved') {
@@ -384,6 +386,11 @@ const getPaymentProofsReport = async (query: any) => {
 
   if (filterStart && filterEnd) {
     filter.createdAt = { $gte: filterStart, $lte: filterEnd };
+  }
+
+  const platformDemoIds = await Tenant.find({ isPlatformDemo: true }).distinct('_id');
+  if (platformDemoIds.length > 0) {
+    filter.tenantId = { $nin: platformDemoIds };
   }
 
   const submissions = await PlatformPaymentSubmission.find(filter)

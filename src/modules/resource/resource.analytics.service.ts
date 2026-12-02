@@ -95,7 +95,14 @@ export const getAdminAnalytics = async (q: {
 
   const purchaseMatch: any = { status: { $in: ['active', 'expired'] } };
   if (q.addonCategory) purchaseMatch.category = q.addonCategory;
-  if (q.tenantId && Types.ObjectId.isValid(q.tenantId)) purchaseMatch.tenantId = new Types.ObjectId(q.tenantId);
+  if (q.tenantId && Types.ObjectId.isValid(q.tenantId)) {
+    purchaseMatch.tenantId = new Types.ObjectId(q.tenantId);
+  } else {
+    const demoTenantIds = await Tenant.find({ isPlatformDemo: true }).distinct('_id');
+    if (demoTenantIds.length > 0) {
+      purchaseMatch.tenantId = { $nin: demoTenantIds };
+    }
+  }
   const sales = await ResourceAddonPurchase.aggregate([
     { $match: purchaseMatch },
     { $group: { _id: '$category', count: { $sum: 1 }, revenue: { $sum: '$totalPrice' } } },

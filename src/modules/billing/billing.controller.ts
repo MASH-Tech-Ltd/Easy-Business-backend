@@ -13,12 +13,15 @@ const getBillingOverview = asyncHandler(async (req: Request, res: Response) => {
     endDate?: string;
   };
 
-  const [totalMerchants, activeSubscriptions, pendingInvoices, allSubs] = await Promise.all([
+  const [totalMerchants, activeSubscriptions, pendingInvoices, allSubs, platformDemoTenants] = await Promise.all([
     Tenant.countDocuments(),
     Subscription.countDocuments({ status: 'active' }),
     Subscription.countDocuments({ status: 'pending' }),
     Subscription.find({ isTrial: false, status: { $in: ['active', 'expired', 'cancelled'] } }).populate('packageId'),
+    Tenant.find({ isPlatformDemo: true }).select('_id').lean(),
   ]);
+
+  const platformDemoSet = new Set(platformDemoTenants.map((t: any) => t._id.toString()));
 
   let totalRevenue = 0;
   let grossRevenue = 0;
@@ -65,6 +68,7 @@ const getBillingOverview = asyncHandler(async (req: Request, res: Response) => {
   }
 
   allSubs.forEach((sub: any) => {
+    if (sub.tenantId && platformDemoSet.has(sub.tenantId.toString())) return;
     const pkg = sub.packageId;
     if (!pkg) return;
 
@@ -182,7 +186,11 @@ const getRevenueReport = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
+  const platformDemoIds = await Tenant.find({ isPlatformDemo: true }).distinct('_id');
   const filter: any = { isTrial: false };
+  if (platformDemoIds.length > 0) {
+    filter.tenantId = { $nin: platformDemoIds };
+  }
   if (status && status !== 'all') {
     filter.status = status;
   } else {

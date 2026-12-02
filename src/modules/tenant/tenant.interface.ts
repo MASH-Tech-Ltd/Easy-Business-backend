@@ -11,6 +11,7 @@ export interface ITenant extends Document {
   status: 'active' | 'inactive' | 'suspended' | 'pending' | 'banned';
   isOnline?: boolean;
   isOnlineByAdmin?: boolean;
+  isPlatformDemo?: boolean;
   domainStatus?: 'pending' | 'active' | 'failed' | undefined;
   sslValidationRecords?: any[];
   contactEmail?: string;
