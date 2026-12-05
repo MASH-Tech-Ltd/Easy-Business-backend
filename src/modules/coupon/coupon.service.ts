@@ -883,6 +883,42 @@ const releaseCouponOnOrderDelete = async (orderId: string, tenantId: string) => 
   }
 };
 
+const hasActiveCoupons = async (
+  tenantId: string
+): Promise<{ hasActiveCoupons: boolean }> => {
+  const now = new Date();
+  const activeCoupon = await Coupon.exists({
+    tenantId: new Types.ObjectId(tenantId),
+    isActive: true,
+    startDate: { $lte: now },
+    expiryDate: { $gte: now },
+    $and: [
+      {
+        $expr: {
+          $lt: [{ $add: ['$usedCount', '$pendingCount'] }, '$usageLimit'],
+        },
+      },
+      {
+        $or: [
+          { maxTotalDiscountBudget: null },
+          { maxTotalDiscountBudget: { $exists: false } },
+          { maxTotalDiscountBudget: { $lte: 0 } },
+          {
+            $expr: {
+              $lt: [
+                { $add: ['$totalDiscountGiven', '$pendingDiscountAmount'] },
+                '$maxTotalDiscountBudget',
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  return { hasActiveCoupons: Boolean(activeCoupon) };
+};
+
 export const CouponService = {
   createCoupon,
   getCouponsByTenant,
@@ -892,6 +928,7 @@ export const CouponService = {
   deleteCoupon,
   getCouponAnalytics,
   validateCouponForOrder,
+  hasActiveCoupons,
   reserveCouponForOrder,
   syncOrderCouponLifecycle,
   releaseCouponOnOrderDelete,

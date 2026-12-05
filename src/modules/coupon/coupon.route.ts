@@ -1,11 +1,18 @@
 import { Router } from 'express';
 import { authMiddleware } from '../../middleware/authMiddleware';
-import { checkoutLimiter, dashboardLimiter } from '../../middleware/rateLimiter';
+import { checkoutLimiter, dashboardLimiter, storefrontPublicLimiter } from '../../middleware/rateLimiter';
 import { validateRequest } from '../../middleware/validateRequest';
 import { CouponController } from './coupon.controller';
 import { CouponValidation } from './coupon.validation';
 
 const router = Router();
+
+// Public storefront check for active coupons (must stay above '/:id')
+router.get(
+  '/has-active',
+  storefrontPublicLimiter,
+  CouponController.checkActiveCoupons
+);
 
 // Public storefront coupon validation (tenantId resolved via global tenantMiddleware)
 router.post(

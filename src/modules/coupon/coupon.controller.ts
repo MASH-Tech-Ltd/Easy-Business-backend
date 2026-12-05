@@ -101,6 +101,16 @@ const validateCoupon = asyncHandler(async (req: Request, res: Response) => {
   ApiResponse.sendSuccess(res, 200, result.message, result);
 });
 
+const checkActiveCoupons = asyncHandler(async (req: Request, res: Response) => {
+  const tenantId = (req as any).tenantId || (req as any).user?.tenantId;
+  if (!tenantId) {
+    return ApiResponse.sendError(res, 400, 'Store context could not be resolved');
+  }
+
+  const result = await CouponService.hasActiveCoupons(String(tenantId));
+  ApiResponse.sendSuccess(res, 200, 'Active coupon status checked', result);
+});
+
 export const CouponController = {
   createCoupon,
   getCoupons,
@@ -110,4 +120,5 @@ export const CouponController = {
   deleteCoupon,
   getCouponAnalytics,
   validateCoupon,
+  checkActiveCoupons,
 };
