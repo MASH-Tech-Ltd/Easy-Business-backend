@@ -14,6 +14,7 @@ import { User } from '../auth/auth.model';
 import { normalizeBDPhone } from '../../utils/phoneHelper';
 import { BlockedPhoneService } from '../blockedPhone/blockedPhone.service';
 import { TenantCapiService } from '../analytics/tenantCapi.service';
+import { CouponService } from '../coupon/coupon.service';
 
 const generateUniqueOrderId = async (): Promise<string> => {
   let newOrderId = '';
@@ -45,6 +46,12 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
   const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
   const district = addressParts[addressParts.length - 2] || '';
   const division = addressParts[addressParts.length - 1] || '';
+
+  let couponReservation: {
+    couponId: string;
+    couponCode: string;
+    appliedDiscount: number;
+  } | null = null;
 
   try {
     // ── Step 1: Fetch real product prices from DB (prevents client price manipulation) ──
@@ -120,18 +127,50 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
       defaultCost
     );
 
-    // ── Step 4: Override ALL money fields — client values are fully ignored ──────
+    // ── Step 4: Validate & apply optional coupon on server-trusted totals ───────
+    let finalDiscount = 0;
+    let finalShippingCharge = trustedShippingCharge;
+
+    if (payload.couponCode && String(payload.couponCode).trim()) {
+      const couponRes = await CouponService.validateCouponForOrder({
+        tenantId: String(payload.tenantId),
+        code: String(payload.couponCode),
+        items: payload.items as any[],
+        customerPhone: payload.customerPhone,
+        shippingCharge: trustedShippingCharge,
+      });
+
+      finalDiscount = couponRes.discountAmount;
+      if (couponRes.waivedShipping) {
+        finalShippingCharge = 0;
+      }
+      payload.couponId = couponRes.couponId as any;
+      payload.couponCode = couponRes.code;
+      couponReservation = {
+        couponId: couponRes.couponId,
+        couponCode: couponRes.code,
+        appliedDiscount: couponRes.waivedShipping
+          ? trustedShippingCharge
+          : couponRes.discountAmount,
+      };
+    }
+
+    // ── Step 5: Override ALL money fields — client values are fully ignored ──────
     payload.subTotal = Math.round(trustedSubTotal);
-    payload.discount = 0;
-    payload.shippingCharge = trustedShippingCharge;
-    payload.totalPrice = payload.isDeliveryChargePaid 
-      ? Math.round(trustedSubTotal) 
-      : Math.round(trustedSubTotal + trustedShippingCharge);
+    payload.discount = finalDiscount;
+    payload.shippingCharge = finalShippingCharge;
+    const netProductTotal = Math.max(0, Math.round(trustedSubTotal) - finalDiscount);
+    payload.totalPrice = payload.isDeliveryChargePaid
+      ? netProductTotal
+      : Math.round(netProductTotal + finalShippingCharge);
     payload.orderSourceType = 'storefront';
     payload.orderSource = 'Website';
   } catch (err) {
-    // SECURITY: Do NOT fall through — if price recalculation fails, reject the order entirely
+    // SECURITY: Do NOT fall through — if price/coupon verification fails, reject the order entirely
     // to prevent client-manipulated prices from being saved.
+    if (err instanceof CustomError) {
+      throw err;
+    }
     throw new CustomError(400, `Order rejected: could not verify product prices. Please try again. (${(err as Error).message})`);
   }
   // ─────────────────────────────────────────────────────────────────────────────
@@ -139,6 +178,26 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
   payload.orderId = await generateUniqueOrderId();
 
   const result = await Order.create(payload);
+
+  if (payload.couponId && payload.couponCode) {
+    try {
+      const initialCouponStatus =
+        payload.paymentStatus === 'paid' ? 'completed' : 'pending';
+      await CouponService.reserveCouponForOrder({
+        tenantId: String(payload.tenantId),
+        couponId: String(payload.couponId),
+        couponCode: String(payload.couponCode),
+        orderId: String(result._id),
+        orderNumber: result.orderId,
+        customerPhone: payload.customerPhone,
+        appliedDiscount: couponReservation?.appliedDiscount ?? (payload.discount || 0),
+        initialStatus: initialCouponStatus,
+      });
+    } catch (couponErr) {
+      await Order.deleteOne({ _id: result._id }).catch(() => {});
+      throw couponErr;
+    }
+  }
 
   try {
     const existingCustomer = await Customer.findOne({ 
@@ -622,6 +681,19 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
   // Perform the update
   const result = await Order.findOneAndUpdate({ _id: id, tenantId }, payload, { returnDocument: 'after' });
 
+  if (result && result.couponId) {
+    try {
+      await CouponService.syncOrderCouponLifecycle({
+        orderId: String(result._id),
+        tenantId,
+        newOrderStatus: result.status,
+        newPaymentStatus: result.paymentStatus,
+      });
+    } catch (couponSyncErr) {
+      console.error('Error syncing coupon lifecycle on order update:', couponSyncErr);
+    }
+  }
+
   // 2. Apply new stock if the order is now completed AND (it was previously not completed OR the items changed)
   if (result && isNewCompleted && (!isOldCompleted || itemsChanged)) {
     try {
@@ -666,6 +738,13 @@ const deleteOrder = async (id: string, tenantId: string) => {
     throw new CustomError(400, 'Only pending orders can be deleted.');
   }
   const result = await Order.findOneAndDelete({ _id: id, tenantId });
+  if (result && order.couponId) {
+    try {
+      await CouponService.releaseCouponOnOrderDelete(String(order._id), tenantId);
+    } catch (couponErr) {
+      console.error('Error releasing coupon on order delete:', couponErr);
+    }
+  }
   return result;
 };
 

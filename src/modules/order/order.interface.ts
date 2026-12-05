@@ -34,6 +34,8 @@ export interface IOrder extends Document {
   tenantId: Types.ObjectId;
   subTotal: number;
   discount?: number;
+  couponId?: Types.ObjectId | string;
+  couponCode?: string;
   shippingCharge: number;
   totalPrice: number;
   isDeliveryChargePaid?: boolean;

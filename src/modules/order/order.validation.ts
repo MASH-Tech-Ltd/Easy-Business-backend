@@ -18,6 +18,7 @@ export const createOrderValidation = z.object({
       )
       .min(1, 'Order must contain at least 1 item'),
     tenantId: z.string().optional(),
+    couponCode: z.string().trim().optional(),
     subTotal: z.number().min(0).optional(),
     shippingCharge: z.number().min(0).optional(),
     totalPrice: z.number().min(0).optional(),

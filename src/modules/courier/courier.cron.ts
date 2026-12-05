@@ -1,5 +1,6 @@
 import cron from 'node-cron';
 import { Order } from '../order/order.model';
+import { CouponService } from '../coupon/coupon.service';
 import { Courier } from './courier.model';
 import { Tenant } from '../tenant/tenant.model';
 import { decryptText } from '../../utils/encryption';
@@ -305,6 +306,19 @@ export const runCourierStatusSync = async (options?: RunCourierSyncOptions): Pro
                 order.paymentStatus = 'paid';
               }
               await order.save();
+
+              if (order.couponId) {
+                try {
+                  await CouponService.syncOrderCouponLifecycle({
+                    orderId: String(order._id),
+                    tenantId: String(order.tenantId),
+                    newOrderStatus: newStatus,
+                    newPaymentStatus: order.paymentStatus,
+                  });
+                } catch (couponSyncErr) {
+                  console.error(`[Courier Cron] Error syncing coupon for order ${order.orderId}:`, couponSyncErr);
+                }
+              }
 
               // If order became cancelled or returned from a confirmed/shipped state, revert stock
               if ((newStatus === 'cancelled' || newStatus === 'returned') && ['confirmed', 'shipped'].includes(oldStatus)) {

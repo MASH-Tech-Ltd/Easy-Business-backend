@@ -30,6 +30,7 @@ import { AffiliateRoutes } from '../modules/affiliate/affiliate.route';
 import { BlockedPhoneRoutes } from '../modules/blockedPhone/blockedPhone.route';
 import { MediaRoutes } from '../modules/media/media.route';
 import { ResourceRoutes } from '../modules/resource/resource.route';
+import { CouponRoutes } from '../modules/coupon/coupon.route';
 
 
 const router = Router();
@@ -154,6 +155,10 @@ const moduleRoutes = [
   {
     path: '/resources',
     route: ResourceRoutes,
+  },
+  {
+    path: '/coupons',
+    route: CouponRoutes,
   },
 ];
 

@@ -24,6 +24,8 @@ const orderSchema = new Schema<IOrder>(
     tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', required: true },
     subTotal: { type: Number, required: true },
     discount: { type: Number, default: 0 },
+    couponId: { type: Schema.Types.ObjectId, ref: 'Coupon' },
+    couponCode: { type: String, trim: true, uppercase: true },
     shippingCharge: { type: Number, default: 0 },
     totalPrice: { type: Number, required: true },
     isDeliveryChargePaid: { type: Boolean, default: false },
