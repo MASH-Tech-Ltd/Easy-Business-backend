@@ -307,6 +307,12 @@ const updateMyStore = async (tenantId: string, payload: any) => {
     throw new CustomError(404, 'Store not found');
   }
 
+  void CacheInvalidation.invalidateStoreSettings(String(tenantId), [
+    updatedStore.slug,
+    updatedStore.domain || '',
+    updatedStore.customDomain || '',
+  ]);
+
   // Automatically keep Theme footer contactInfo and policies in sync with Profile store settings
   try {
     const themeUpdate: any = {};
