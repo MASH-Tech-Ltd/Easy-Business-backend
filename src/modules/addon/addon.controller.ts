@@ -82,6 +82,15 @@ const predefinedAddons = [
     billingCycle: "monthly",
     defaultLimit: 1000,
     isActive: true,
+  },
+  {
+    name: "AI Product Autofill",
+    slug: "ai_product_autofill",
+    description: "Automatically extract product titles, descriptions, features, and technical specifications using AI.",
+    price: 149,
+    billingCycle: "monthly",
+    defaultLimit: 5,
+    isActive: true,
   }
 ];
 

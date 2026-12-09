@@ -340,6 +340,32 @@ export const uploadLimiter = rateLimit({
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
+// 9. AI AUTOFILL LIMITER  (per-user & per-merchant burst protection)
+// ──────────────────────────────────────────────────────────────────────────────
+export const aiAutofillLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 10,                   // 10 AI autofill requests per 5 min per merchant user
+  message: {
+    success: false,
+    message: 'Too many AI autofill requests. Please wait a few minutes before trying again.',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { xForwardedForHeader: false, default: false, singleCount: false },
+  store: new RedisRateLimitStore('ai_autofill', new BoundedMemoryStore(5_000)),
+  keyGenerator: (req: Request) => {
+    const tenantPart = req.user?.tenantId ? String(req.user.tenantId) : 'no-tenant';
+    const userPart = req.user?.userId || req.user?._id || getRateLimitKey(req);
+    return `${tenantPart}:${userPart}`;
+  },
+  handler: async (req: Request, res: Response, _next: NextFunction, options) => {
+    const ip = getClientIp(req);
+    await handleRateLimitViolation(ip, req, 10, `AI autofill rate limit exceeded (${options.max}/5min)`);
+    res.status(options.statusCode).json(options.message);
+  },
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
 // LEGACY: Custom Rate Limiter Factory (kept for backward compatibility)
 // ──────────────────────────────────────────────────────────────────────────────
 export const customRateLimit = (windowMs: number, max: number, messageText: string) => {

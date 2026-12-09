@@ -136,6 +136,20 @@ export const allAddonDefinitions = [
     applicablePlans: ['premium'],
     badge: 'Premium Exclusive',
   },
+  {
+    matchSlugs: ['ai_product_autofill', 'ai-product-autofill'],
+    matchNames: ['AI Product Autofill'],
+    name: 'AI Product Autofill',
+    slug: 'ai_product_autofill',
+    description: 'Automatically extract product titles, descriptions, features, and technical specifications from raw text using AI.',
+    price: 149,
+    billingCycle: 'monthly',
+    defaultLimit: 5,
+    isActive: true,
+    applicablePlans: ['basic', 'standard', 'premium'],
+    badge: 'All Plans',
+    preserveAdminConfig: true,
+  },
 ];
 
 /**
@@ -153,6 +167,9 @@ export const ensureAddons = async (): Promise<void> => {
       });
 
       if (existing) {
+        if ((def as { preserveAdminConfig?: boolean }).preserveAdminConfig) {
+          continue;
+        }
         // Update existing record
         await Addon.updateOne(
           { _id: existing._id },

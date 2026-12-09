@@ -130,6 +130,10 @@ const createProduct = asyncHandler(async (req: Request, res: Response) => {
     req.body.variants = [];
   }
 
+  if (req.body.stock === undefined || isNaN(Number(req.body.stock)) || Number(req.body.stock) <= 0) {
+    throw new CustomError(400, "Stock quantity must be greater than 0 when creating a product");
+  }
+
   req.body.images = [];
   if (req.files && Array.isArray(req.files)) {
     if (req.files.length > 4) {

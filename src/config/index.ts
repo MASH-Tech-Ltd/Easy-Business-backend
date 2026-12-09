@@ -147,6 +147,19 @@ const config = {
     adminDashboardUrl: process.env.ADMIN_DASHBOARD_URL?.trim() || '',
     merchantDashboardUrl: process.env.MERCHANT_DASHBOARD_URL?.trim() || '',
   },
+
+  // Google Gemini AI (server-side only — NEVER expose to frontends)
+  ai: {
+    geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+    geminiTimeoutMs: Math.max(2000, Number(process.env.GEMINI_TIMEOUT) || 15000),
+    autofillDailyLimit: Math.max(1, Number(process.env.AI_AUTOFILL_DAILY_LIMIT) || 5),
+    autofillMaxInputChars: Math.max(200, Number(process.env.AI_AUTOFILL_MAX_INPUT_CHARS) || 4000),
+    autofillMaxOutputTokens: Math.max(256, Number(process.env.AI_AUTOFILL_MAX_OUTPUT_TOKENS) || 2048),
+    rpmLimit: Math.max(1, Number(process.env.AI_RPM_LIMIT) || 15),
+    tpmLimit: Math.max(1000, Number(process.env.AI_TPM_LIMIT) || 250000),
+    rpdLimit: Math.max(1, Number(process.env.AI_RPD_LIMIT) || 500),
+  },
 } as const;
 
 export type Config = typeof config;
