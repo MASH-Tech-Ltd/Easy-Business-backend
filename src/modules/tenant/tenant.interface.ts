@@ -21,6 +21,7 @@ export interface ITenant extends Document {
   theme?: Record<string, any>;
   settings?: Record<string, any>;
   showDemoSeed?: boolean;
+  freeAutofillUsed?: number;
   slugChanges?: Date[];
   referralCodeUsed?: string;
   referredBy?: string;

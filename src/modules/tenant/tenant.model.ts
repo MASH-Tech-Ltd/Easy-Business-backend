@@ -22,6 +22,7 @@ const tenantSchema = new Schema<ITenant>(
     theme: { type: Schema.Types.Mixed },
     settings: { type: Schema.Types.Mixed },
     showDemoSeed: { type: Boolean, default: true },
+    freeAutofillUsed: { type: Number, default: 0, min: 0 },
     slugChanges: [{ type: Date }],
     referralCodeUsed: { type: String, trim: true },
     referredBy: { type: String, trim: true },

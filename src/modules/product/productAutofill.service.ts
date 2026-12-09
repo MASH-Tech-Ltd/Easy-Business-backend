@@ -76,13 +76,28 @@ const setCachedResult = (key: string, data: AiAutofillOutput): void => {
   recentAutofillCache.set(key, { data, expiresAt: Date.now() + DEDUP_TTL_MS });
 };
 
+const getSubscriptionFreeAutofillLimit = (subscription: any): number => {
+  if (!subscription || subscription.isTrial) return 0;
+  const planName = String(subscription?.packageId?.name || '').trim().toLowerCase();
+  if (planName.startsWith('basic')) return 2;
+  if (planName.startsWith('standard')) return 4;
+  if (planName.startsWith('premium')) return 7;
+  return 0;
+};
+
 const resolveAddonEntitlement = async (
   tenantId: string
-): Promise<{ enabled: boolean; reason?: string; dailyLimit: number }> => {
+): Promise<{
+  enabled: boolean;
+  mode: 'addon_daily' | 'subscription_free';
+  reason?: string;
+  dailyLimit: number;
+}> => {
   const addon = await Addon.findOne({ slug: AI_AUTOFILL_ADDON_SLUG }).lean();
   if (!addon) {
     return {
       enabled: false,
+      mode: 'addon_daily',
       reason: 'ADDON_NOT_CONFIGURED',
       dailyLimit: config.ai.autofillDailyLimit,
     };
@@ -91,6 +106,7 @@ const resolveAddonEntitlement = async (
   if (!addon.isActive) {
     return {
       enabled: false,
+      mode: 'addon_daily',
       reason: 'ADDON_DISABLED_BY_ADMIN',
       dailyLimit: config.ai.autofillDailyLimit,
     };
@@ -100,12 +116,14 @@ const resolveAddonEntitlement = async (
     tenantId: new Types.ObjectId(tenantId),
     status: 'active',
   })
+    .populate('packageId', 'name')
     .populate('purchasedAddons.addonId')
     .lean();
 
   if (!subscription) {
     return {
       enabled: false,
+      mode: 'addon_daily',
       reason: 'NO_ACTIVE_SUBSCRIPTION',
       dailyLimit: addon.defaultLimit || config.ai.autofillDailyLimit,
     };
@@ -118,24 +136,35 @@ const resolveAddonEntitlement = async (
       pa.status === 'active'
   );
 
-  if (!purchased) {
+  if (purchased) {
+    const configuredLimit =
+      Number(purchased.limit) > 0
+        ? Number(purchased.limit)
+        : Number(addon.defaultLimit) > 0
+          ? Number(addon.defaultLimit)
+          : config.ai.autofillDailyLimit;
+
     return {
-      enabled: false,
-      reason: 'ADDON_NOT_PURCHASED',
-      dailyLimit: addon.defaultLimit || config.ai.autofillDailyLimit,
+      enabled: true,
+      mode: 'addon_daily',
+      dailyLimit: configuredLimit,
     };
   }
 
-  const configuredLimit =
-    Number(purchased.limit) > 0
-      ? Number(purchased.limit)
-      : Number(addon.defaultLimit) > 0
-        ? Number(addon.defaultLimit)
-        : config.ai.autofillDailyLimit;
+  const freeLimit = getSubscriptionFreeAutofillLimit(subscription);
+  if (freeLimit > 0) {
+    return {
+      enabled: true,
+      mode: 'subscription_free',
+      dailyLimit: freeLimit,
+    };
+  }
 
   return {
-    enabled: true,
-    dailyLimit: configuredLimit,
+    enabled: false,
+    mode: 'addon_daily',
+    reason: 'ADDON_NOT_PURCHASED',
+    dailyLimit: addon.defaultLimit || config.ai.autofillDailyLimit,
   };
 };
 
@@ -223,20 +252,88 @@ const releaseDailyUsageSlot = async (tenantId: string, dateKey: string): Promise
   }
 };
 
+const reserveFreeSubscriptionSlot = async (
+  tenantId: string,
+  limit: number
+): Promise<AutofillUsageInfo> => {
+  const tenantObjId = new Types.ObjectId(tenantId);
+  const dateKey = getQuotaDateKey();
+
+  const updatedTenant = await Tenant.findOneAndUpdate(
+    {
+      _id: tenantObjId,
+      $or: [
+        { freeAutofillUsed: { $lt: limit } },
+        { freeAutofillUsed: { $exists: false } },
+      ],
+    },
+    { $inc: { freeAutofillUsed: 1 } },
+    { new: true }
+  )
+    .select('freeAutofillUsed')
+    .lean();
+
+  if (!updatedTenant) {
+    throw new CustomError(
+      429,
+      `Free AI Autofill limit reached (${limit}/${limit} used). Purchase the AI Product Autofill add-on from Subscription > Add-ons for daily access.`
+    );
+  }
+
+  // Record daily/monthly request count in AiUsage for admin analytics
+  await AiUsage.updateOne(
+    { tenantId: tenantObjId, dateKey },
+    { $inc: { count: 1 }, $set: { lastUsedAt: new Date() } },
+    { upsert: true }
+  ).catch(() => {});
+
+  const used = updatedTenant.freeAutofillUsed ?? 1;
+  return {
+    enabled: true,
+    used,
+    limit,
+    remaining: Math.max(0, limit - used),
+    dateKey,
+  };
+};
+
+const releaseFreeSubscriptionSlot = async (tenantId: string, dateKey: string): Promise<void> => {
+  try {
+    const tenantObjId = new Types.ObjectId(tenantId);
+    await Promise.all([
+      Tenant.updateOne(
+        { _id: tenantObjId, freeAutofillUsed: { $gt: 0 } },
+        { $inc: { freeAutofillUsed: -1 } }
+      ),
+      AiUsage.updateOne(
+        { tenantId: tenantObjId, dateKey, count: { $gt: 0 } },
+        { $inc: { count: -1 } }
+      ),
+    ]);
+  } catch {
+    // Best-effort rollback; never mask the original error
+  }
+};
+
 const getDailyUsage = async (tenantId: string): Promise<AutofillUsageInfo> => {
   const dateKey = getQuotaDateKey();
-  const [entitlement, existing, globalStats] = await Promise.all([
+  const tenantObjId = new Types.ObjectId(tenantId);
+  const [entitlement, existing, tenantDoc, globalStats] = await Promise.all([
     resolveAddonEntitlement(tenantId),
     AiUsage.findOne({
-      tenantId: new Types.ObjectId(tenantId),
+      tenantId: tenantObjId,
       dateKey,
     })
       .select('count')
       .lean(),
+    Tenant.findById(tenantObjId).select('freeAutofillUsed').lean(),
     AiGlobalStats.findById(AI_AUTOFILL_ADDON_SLUG).select('showBetaBadge').lean(),
   ]);
   const limit = entitlement.dailyLimit;
-  const used = existing?.count ?? 0;
+  const used =
+    entitlement.mode === 'subscription_free'
+      ? tenantDoc?.freeAutofillUsed ?? 0
+      : existing?.count ?? 0;
   return {
     enabled: entitlement.enabled,
     showBetaBadge: globalStats?.showBetaBadge !== false,
@@ -461,8 +558,11 @@ const autofillProduct = async (
   // Check platform-wide Free Tier guardrails (RPM, TPM, RPD) before consuming merchant slot
   const platformWindow = await reservePlatformFreeTierQuota();
 
-  // Reserve daily quota atomically before calling external AI provider
-  const usage = await reserveDailyUsageSlot(tenantId, entitlement.dailyLimit);
+  // Reserve quota atomically before calling external AI provider
+  const usage =
+    entitlement.mode === 'subscription_free'
+      ? await reserveFreeSubscriptionSlot(tenantId, entitlement.dailyLimit)
+      : await reserveDailyUsageSlot(tenantId, entitlement.dailyLimit);
 
   try {
     // Fetch ONLY this merchant's active categories (strict tenant isolation)
@@ -599,7 +699,11 @@ ${trimmedText}
     const statusCode = err instanceof CustomError ? err.statusCode : 500;
     const errMsg = err instanceof Error ? err.message : 'Unknown AI error';
     if (statusCode >= 500 || statusCode === 429) {
-      await releaseDailyUsageSlot(tenantId, usage.dateKey);
+      if (entitlement.mode === 'subscription_free') {
+        await releaseFreeSubscriptionSlot(tenantId, usage.dateKey);
+      } else {
+        await releaseDailyUsageSlot(tenantId, usage.dateKey);
+      }
       if (errMsg !== 'AI response did not match the expected product structure. Please try again.') {
         void AiGlobalStats.updateOne(
           { _id: AI_AUTOFILL_ADDON_SLUG },
