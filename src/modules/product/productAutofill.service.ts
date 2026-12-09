@@ -92,14 +92,25 @@ const resolveAddonEntitlement = async (
   mode: 'addon_daily' | 'subscription_free';
   reason?: string;
   dailyLimit: number;
+  monthlyLimit?: number;
+  monthlyUsed?: number;
+  addonId?: Types.ObjectId;
 }> => {
-  const addon = await Addon.findOne({ slug: AI_AUTOFILL_ADDON_SLUG }).lean();
+  const [addon, globalStats] = await Promise.all([
+    Addon.findOne({ slug: AI_AUTOFILL_ADDON_SLUG }).lean(),
+    AiGlobalStats.findById(AI_AUTOFILL_ADDON_SLUG).select('dailyLimit').lean(),
+  ]);
+  const perMerchantDailyLimit =
+    Number(globalStats?.dailyLimit) > 0
+      ? Number(globalStats?.dailyLimit)
+      : config.ai.autofillDailyLimit;
+
   if (!addon) {
     return {
       enabled: false,
       mode: 'addon_daily',
       reason: 'ADDON_NOT_CONFIGURED',
-      dailyLimit: config.ai.autofillDailyLimit,
+      dailyLimit: perMerchantDailyLimit,
     };
   }
 
@@ -108,7 +119,7 @@ const resolveAddonEntitlement = async (
       enabled: false,
       mode: 'addon_daily',
       reason: 'ADDON_DISABLED_BY_ADMIN',
-      dailyLimit: config.ai.autofillDailyLimit,
+      dailyLimit: perMerchantDailyLimit,
     };
   }
 
@@ -125,7 +136,7 @@ const resolveAddonEntitlement = async (
       enabled: false,
       mode: 'addon_daily',
       reason: 'NO_ACTIVE_SUBSCRIPTION',
-      dailyLimit: addon.defaultLimit || config.ai.autofillDailyLimit,
+      dailyLimit: perMerchantDailyLimit,
     };
   }
 
@@ -137,17 +148,21 @@ const resolveAddonEntitlement = async (
   );
 
   if (purchased) {
-    const configuredLimit =
+    const monthlyLimit =
       Number(purchased.limit) > 0
         ? Number(purchased.limit)
         : Number(addon.defaultLimit) > 0
           ? Number(addon.defaultLimit)
-          : config.ai.autofillDailyLimit;
+          : 0;
+    const monthlyUsed = Number(purchased.used) || 0;
 
     return {
       enabled: true,
       mode: 'addon_daily',
-      dailyLimit: configuredLimit,
+      dailyLimit: perMerchantDailyLimit,
+      monthlyLimit,
+      monthlyUsed,
+      addonId: addon._id as Types.ObjectId,
     };
   }
 
@@ -164,7 +179,7 @@ const resolveAddonEntitlement = async (
     enabled: false,
     mode: 'addon_daily',
     reason: 'ADDON_NOT_PURCHASED',
-    dailyLimit: addon.defaultLimit || config.ai.autofillDailyLimit,
+    dailyLimit: perMerchantDailyLimit,
   };
 };
 
@@ -334,13 +349,20 @@ const getDailyUsage = async (tenantId: string): Promise<AutofillUsageInfo> => {
     entitlement.mode === 'subscription_free'
       ? tenantDoc?.freeAutofillUsed ?? 0
       : existing?.count ?? 0;
+  const dailyRemaining = Math.max(0, limit - used);
+  const remaining =
+    entitlement.mode === 'addon_daily' &&
+    entitlement.monthlyLimit &&
+    entitlement.monthlyLimit > 0
+      ? Math.min(dailyRemaining, Math.max(0, entitlement.monthlyLimit - (entitlement.monthlyUsed ?? 0)))
+      : dailyRemaining;
   return {
     enabled: entitlement.enabled,
     showBetaBadge: globalStats?.showBetaBadge !== false,
     ...(entitlement.reason ? { reason: entitlement.reason } : {}),
     used,
     limit,
-    remaining: Math.max(0, limit - used),
+    remaining,
     dateKey,
   };
 };
@@ -558,6 +580,19 @@ const autofillProduct = async (
   // Check platform-wide Free Tier guardrails (RPM, TPM, RPD) before consuming merchant slot
   const platformWindow = await reservePlatformFreeTierQuota();
 
+  // Enforce monthly billing limit for purchased add-on before reserving daily slot
+  if (
+    entitlement.mode === 'addon_daily' &&
+    entitlement.monthlyLimit &&
+    entitlement.monthlyLimit > 0 &&
+    (entitlement.monthlyUsed ?? 0) >= entitlement.monthlyLimit
+  ) {
+    throw new CustomError(
+      429,
+      `Monthly AI Autofill add-on limit (${entitlement.monthlyLimit}/${entitlement.monthlyLimit}) reached. Please extend or renew your add-on.`
+    );
+  }
+
   // Reserve quota atomically before calling external AI provider
   const usage =
     entitlement.mode === 'subscription_free'
@@ -664,6 +699,23 @@ ${trimmedText}
         { _id: AI_AUTOFILL_ADDON_SLUG, dayKey: platformWindow.dayKey },
         { $inc: { dayTokens: tokenUsage.totalTokens } }
       ),
+      ...(entitlement.mode === 'addon_daily' && entitlement.addonId
+        ? [
+            Subscription.updateOne(
+              {
+                tenantId: new Types.ObjectId(tenantId),
+                status: 'active',
+                'purchasedAddons.addonId': entitlement.addonId,
+              },
+              {
+                $inc: {
+                  'purchasedAddons.$.used': 1,
+                  'purchasedAddons.$.paidUsed': 1,
+                },
+              }
+            ),
+          ]
+        : []),
     ]).catch(() => {
       // Non-blocking metrics update
     });
@@ -858,7 +910,7 @@ const getAdminAnalytics = async () => {
       maxOutputTokens: config.ai.autofillMaxOutputTokens,
       maxInputChars: config.ai.autofillMaxInputChars,
       timeoutMs: config.ai.geminiTimeoutMs,
-      defaultDailyLimit: addon?.defaultLimit || config.ai.autofillDailyLimit,
+      defaultDailyLimit: globalStats?.dailyLimit || config.ai.autofillDailyLimit,
       apiKeyConfigured: Boolean(config.ai.geminiApiKey),
       showBetaBadge: globalStats?.showBetaBadge !== false,
     },
@@ -963,29 +1015,16 @@ const updateAdminDailyLimit = async (payload: {
     showBetaBadge?: boolean;
   } = {};
 
+  const globalUpdate: Record<string, number | boolean> = {};
   if (payload.dailyLimit !== undefined) {
     const safeLimit = Math.floor(Number(payload.dailyLimit));
     if (!Number.isFinite(safeLimit) || safeLimit < 1 || safeLimit > 1000) {
       throw new CustomError(400, 'Daily limit must be an integer between 1 and 1000.');
     }
-
-    const addon = await Addon.findOneAndUpdate(
-      { slug: AI_AUTOFILL_ADDON_SLUG },
-      { $set: { defaultLimit: safeLimit } },
-      { new: true }
-    ).lean();
-
-    if (addon) {
-      await Subscription.updateMany(
-        { 'purchasedAddons.addonId': addon._id },
-        { $set: { 'purchasedAddons.$[elem].limit': safeLimit } },
-        { arrayFilters: [{ 'elem.addonId': addon._id }] }
-      );
-    }
+    // Store per-merchant daily limit separately from Addon.defaultLimit (monthly billing limit)
+    globalUpdate.dailyLimit = safeLimit;
     result.dailyLimit = safeLimit;
   }
-
-  const globalUpdate: Record<string, number | boolean> = {};
   if (payload.rpmLimit !== undefined) {
     const rpm = Math.floor(Number(payload.rpmLimit));
     if (!Number.isFinite(rpm) || rpm < 1 || rpm > 10000) {

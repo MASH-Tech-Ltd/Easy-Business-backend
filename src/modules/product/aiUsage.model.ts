@@ -52,7 +52,8 @@ export interface IAiGlobalStats {
   dayKey: string; // YYYY-MM-DD (UTC)
   dayRequests: number;
   dayTokens: number;
-  // Admin-configurable Free Tier guardrails
+  // Admin-configurable Free Tier & Per-Merchant daily guardrails
+  dailyLimit?: number;
   rpmLimit?: number;
   tpmLimit?: number;
   rpdLimit?: number;
@@ -76,6 +77,7 @@ const aiGlobalStatsSchema = new Schema<IAiGlobalStats>(
     dayKey: { type: String, default: '' },
     dayRequests: { type: Number, default: 0, min: 0 },
     dayTokens: { type: Number, default: 0, min: 0 },
+    dailyLimit: { type: Number, min: 1 },
     rpmLimit: { type: Number, min: 1 },
     tpmLimit: { type: Number, min: 1000 },
     rpdLimit: { type: Number, min: 1 },
