@@ -148,12 +148,10 @@ const resolveAddonEntitlement = async (
   );
 
   if (purchased) {
-    const monthlyLimit =
-      Number(purchased.limit) > 0
-        ? Number(purchased.limit)
-        : Number(addon.defaultLimit) > 0
-          ? Number(addon.defaultLimit)
-          : 0;
+    const monthlyLimit = Math.max(
+      Number(purchased.limit) || 0,
+      Number(addon.defaultLimit) || 0
+    );
     const monthlyUsed = Number(purchased.used) || 0;
 
     return {

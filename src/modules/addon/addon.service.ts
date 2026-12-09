@@ -1,5 +1,6 @@
 import { IAddon } from './addon.interface';
 import { Addon } from './addon.model';
+import { Subscription } from '../subscription/subscription.model';
 import CustomError from '../../helpers/CustomError';
 
 
@@ -30,6 +31,18 @@ const updateAddon = async (id: string, payload: Partial<IAddon>): Promise<IAddon
   const addon = await Addon.findByIdAndUpdate(id, payload, { returnDocument: 'after' });
   if (!addon) {
     throw new CustomError(404, 'Addon not found');
+  }
+  if (payload.defaultLimit !== undefined && Number(payload.defaultLimit) > 0) {
+    const newDefaultLimit = Number(payload.defaultLimit);
+    await Subscription.updateMany(
+      { status: 'active', 'purchasedAddons.addonId': addon._id },
+      { $set: { 'purchasedAddons.$[elem].limit': newDefaultLimit } },
+      {
+        arrayFilters: [
+          { 'elem.addonId': addon._id, 'elem.limit': { $lt: newDefaultLimit } },
+        ],
+      }
+    );
   }
   await notifyPackageUpdate();
   return addon;

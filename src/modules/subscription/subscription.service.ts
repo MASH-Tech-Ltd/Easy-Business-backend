@@ -1207,7 +1207,10 @@ const getAllAddonRequests = async (query: any): Promise<{ data: any[]; meta: any
         tenant: sub.tenantId,
         addonId: addon._id,
         addonDetails,
-        limit: addon.limit || 0,
+        limit:
+          addonDetails?.slug === 'ai_product_autofill'
+            ? Math.max(addon.limit || 0, addonDetails?.defaultLimit || 0)
+            : addon.limit || 0,
         used: addon.used || 0,
         status: addon.status || (addon.isActive ? 'active' : 'pending'),
         requestedAt,
