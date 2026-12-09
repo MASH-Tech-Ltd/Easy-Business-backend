@@ -344,18 +344,19 @@ const getDailyUsage = async (tenantId: string): Promise<AutofillUsageInfo> => {
     Tenant.findById(tenantObjId).select('freeAutofillUsed').lean(),
     AiGlobalStats.findById(AI_AUTOFILL_ADDON_SLUG).select('showBetaBadge').lean(),
   ]);
-  const limit = entitlement.dailyLimit;
+  const isAddonWithMonthlyLimit =
+    entitlement.mode === 'addon_daily' &&
+    Boolean(entitlement.monthlyLimit && entitlement.monthlyLimit > 0);
+  const limit = isAddonWithMonthlyLimit
+    ? entitlement.monthlyLimit!
+    : entitlement.dailyLimit;
   const used =
     entitlement.mode === 'subscription_free'
       ? tenantDoc?.freeAutofillUsed ?? 0
-      : existing?.count ?? 0;
-  const dailyRemaining = Math.max(0, limit - used);
-  const remaining =
-    entitlement.mode === 'addon_daily' &&
-    entitlement.monthlyLimit &&
-    entitlement.monthlyLimit > 0
-      ? Math.min(dailyRemaining, Math.max(0, entitlement.monthlyLimit - (entitlement.monthlyUsed ?? 0)))
-      : dailyRemaining;
+      : isAddonWithMonthlyLimit
+        ? entitlement.monthlyUsed ?? 0
+        : existing?.count ?? 0;
+  const remaining = Math.max(0, limit - used);
   return {
     enabled: entitlement.enabled,
     showBetaBadge: globalStats?.showBetaBadge !== false,
