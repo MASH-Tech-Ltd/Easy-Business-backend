@@ -697,6 +697,7 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
   // 2. Apply new stock if the order is now completed AND (it was previously not completed OR the items changed)
   if (result && isNewCompleted && (!isOldCompleted || itemsChanged)) {
     try {
+      const deductedProductIds = new Set<string>();
       for (const item of result.items) {
         let updateRes: any = null;
         if (item.variantId) {
@@ -719,6 +720,49 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
           await Product.findByIdAndUpdate(item.productId, {
             $inc: { salesCount: item.quantity, stock: -item.quantity }
           });
+        }
+
+        if (item.productId) {
+          deductedProductIds.add(String(item.productId));
+        }
+      }
+
+      // Notify merchant if any deducted product's stock dropped below 2 (0 or 1 remaining)
+      if (deductedProductIds.size > 0) {
+        try {
+          const [lowStockProducts, tenantAdmin] = await Promise.all([
+            Product.find({
+              _id: { $in: Array.from(deductedProductIds) },
+              stock: { $lt: 2 },
+            })
+              .select('_id title sku stock')
+              .lean(),
+            User.findOne({ tenantId, role: 'tenant_admin' }).select('_id').lean(),
+          ]);
+
+          if (tenantAdmin && lowStockProducts.length > 0) {
+            const orderRef = String(result._id).slice(-6).toUpperCase();
+            for (const prod of lowStockProducts) {
+              const remainingStock = Math.max(0, Number(prod.stock || 0));
+              const skuInfo = prod.sku ? ` (SKU: ${prod.sku})` : '';
+              const title = remainingStock === 0 ? 'Out of Stock Alert' : 'Low Stock Alert';
+              const message =
+                remainingStock === 0
+                  ? `${prod.title}${skuInfo} is now out of stock (0 left) after confirming Order #${orderRef}.`
+                  : `${prod.title}${skuInfo} is running low — only ${remainingStock} left in stock after confirming Order #${orderRef}.`;
+
+              await notificationService.createNotification(
+                tenantAdmin._id,
+                'LOW_STOCK',
+                title,
+                message,
+                prod._id,
+                tenantId
+              );
+            }
+          }
+        } catch (notifyErr) {
+          console.error('Failed to create low stock notification:', notifyErr);
         }
       }
     } catch (e) {
