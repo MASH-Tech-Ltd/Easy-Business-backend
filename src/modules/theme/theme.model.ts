@@ -65,6 +65,9 @@ export interface ITheme extends Document {
   tenantId: Types.ObjectId;
   themeId: string;
   primaryColor: string;
+  primaryTextColor?: string;
+  discountBadgeColor?: string;
+  discountBadgeTextColor?: string;
   priceColor?: string;
   titleColor?: string;
   fontFamily: string;
@@ -76,7 +79,9 @@ export interface ITheme extends Document {
   chatWidget?: IChatWidgetSetting;
   buttonColors?: {
     addToCart?: string;
+    addToCartText?: string;
     buyNow?: string;
+    buyNowText?: string;
   };
   discountBadgeStyle?: 'save_amount' | 'save_percent' | 'percent_off' | 'sale' | 'custom';
   customLabels?: {
@@ -151,6 +156,9 @@ const themeSchema = new Schema<ITheme>(
     tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', required: true, unique: true },
     themeId: { type: String, default: 'light' },
     primaryColor: { type: String, default: '#111827' },
+    primaryTextColor: { type: String, default: '#ffffff' },
+    discountBadgeColor: { type: String, default: '' },
+    discountBadgeTextColor: { type: String, default: '' },
     priceColor: { type: String, default: '' },
     titleColor: { type: String, default: '' },
     fontFamily: { type: String, default: 'Inter' },
@@ -162,7 +170,9 @@ const themeSchema = new Schema<ITheme>(
     chatWidget: { type: chatWidgetSchema, default: () => ({}) },
     buttonColors: {
       addToCart: { type: String, default: '' },
+      addToCartText: { type: String, default: '' },
       buyNow: { type: String, default: '' },
+      buyNowText: { type: String, default: '' },
     },
     discountBadgeStyle: {
       type: String,
