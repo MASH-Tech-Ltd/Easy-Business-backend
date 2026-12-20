@@ -65,6 +65,8 @@ export interface ITheme extends Document {
   tenantId: Types.ObjectId;
   themeId: string;
   primaryColor: string;
+  priceColor?: string;
+  titleColor?: string;
   fontFamily: string;
   storeTitleFont?: string;
   language?: string;
@@ -75,6 +77,16 @@ export interface ITheme extends Document {
   buttonColors?: {
     addToCart?: string;
     buyNow?: string;
+  };
+  discountBadgeStyle?: 'save_amount' | 'save_percent' | 'percent_off' | 'sale' | 'custom';
+  customLabels?: {
+    save?: string;
+    discountBadgeText?: string;
+    addToCart?: string;
+    buyNow?: string;
+    topCategories?: string;
+    seeAllCategories?: string;
+    collections?: string;
   };
   shippingZones?: IShippingZone[];
   defaultShippingCost?: number;
@@ -138,7 +150,9 @@ const themeSchema = new Schema<ITheme>(
   {
     tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', required: true, unique: true },
     themeId: { type: String, default: 'light' },
-    primaryColor: { type: String, default: '#5022C3' },
+    primaryColor: { type: String, default: '#111827' },
+    priceColor: { type: String, default: '' },
+    titleColor: { type: String, default: '' },
     fontFamily: { type: String, default: 'Inter' },
     storeTitleFont: { type: String, default: 'Inter' },
     language: { type: String, enum: ['en', 'bn'], default: 'en' },
@@ -149,6 +163,20 @@ const themeSchema = new Schema<ITheme>(
     buttonColors: {
       addToCart: { type: String, default: '' },
       buyNow: { type: String, default: '' },
+    },
+    discountBadgeStyle: {
+      type: String,
+      enum: ['save_amount', 'save_percent', 'percent_off', 'sale', 'custom'],
+      default: 'save_amount',
+    },
+    customLabels: {
+      save: { type: String, default: '' },
+      discountBadgeText: { type: String, default: '' },
+      addToCart: { type: String, default: '' },
+      buyNow: { type: String, default: '' },
+      topCategories: { type: String, default: '' },
+      seeAllCategories: { type: String, default: '' },
+      collections: { type: String, default: '' },
     },
     shippingZones: {
       type: [

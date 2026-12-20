@@ -235,7 +235,7 @@ const getTheme = asyncHandler(async (req: Request, res: Response) => {
         return {
           isDefault: true,
           theme: {
-            primaryColor: "#5022C3",
+            primaryColor: "#111827",
             fontFamily: "Inter",
             storeTitleFont: "Inter",
             themeId: "light",
