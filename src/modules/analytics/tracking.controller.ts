@@ -15,6 +15,9 @@ import { TenantCapiService } from './tenantCapi.service';
 import { TenantTrackingEvent } from './tenantTrackingEvent.model';
 import { SecurityLog } from '../system/security.model';
 import { getClientIp } from '../../utils/ipHelper';
+import { CacheService } from '../../services/cache/cache.service';
+import { CacheKeys } from '../../services/cache/cache.keys';
+import { CACHE_TTL } from '../../services/cache/cache.ttl';
 
 const sanitizePublicPlatformMetaPixel = (metaPixel: any) => ({
   enabled: Boolean(metaPixel?.enabled && metaPixel?.pixelId),
@@ -615,50 +618,75 @@ const testPlatformMetaCapi = asyncHandler(async (req: Request, res: Response) =>
 // 6. Public Storefront Tracking Endpoint (Used by Tenant App)
 const getStorefrontTrackingConfig = asyncHandler(async (req: Request, res: Response) => {
   const tenantSlug = req.params.tenantSlug as string;
+  const cacheKey = CacheKeys.storeTrackingConfig(tenantSlug);
 
-  if (tenantSlug === 'main') {
-    // Return Sanitized Platform tracking configuration ONLY for main landing page
-    const platformConfig = await TrackingConfig.findOne({ isPlatform: true });
-    return ApiResponse.sendSuccess(res, 200, 'Platform tracking active', {
-      googleAnalytics: platformConfig?.googleAnalytics?.enabled ? platformConfig.googleAnalytics : { enabled: false, measurementId: '' },
-      metaPixel: sanitizePublicPlatformMetaPixel(platformConfig?.metaPixel),
-      googleTagManager: platformConfig?.googleTagManager?.enabled ? platformConfig.googleTagManager : { enabled: false, containerId: '' },
-      isPlatform: true,
-    });
-  }
+  const { value: result, hit } = await CacheService.getOrSet(
+    cacheKey,
+    async () => {
+      if (tenantSlug === 'main') {
+        // Return Sanitized Platform tracking configuration ONLY for main landing page
+        const platformConfig = await TrackingConfig.findOne({ isPlatform: true }).lean();
+        return {
+          message: 'Platform tracking active',
+          data: {
+            googleAnalytics: platformConfig?.googleAnalytics?.enabled ? platformConfig.googleAnalytics : { enabled: false, measurementId: '' },
+            metaPixel: sanitizePublicPlatformMetaPixel(platformConfig?.metaPixel),
+            googleTagManager: platformConfig?.googleTagManager?.enabled ? platformConfig.googleTagManager : { enabled: false, containerId: '' },
+            isPlatform: true,
+          },
+        };
+      }
 
-  // Resolve merchant tenant
-  const query = normalizeTenantQuery(tenantSlug);
-  const tenant = await Tenant.findOne({ ...query, status: 'active' });
+      // Resolve merchant tenant
+      const query = normalizeTenantQuery(tenantSlug);
+      const tenant = await Tenant.findOne({ ...query, status: 'active' }).select('_id').lean();
 
-  if (!tenant) {
-    return ApiResponse.sendSuccess(res, 200, 'Storefront tracking not found', {
-      googleAnalytics: { enabled: false, measurementId: '' },
-      metaPixel: { enabled: false, pixelId: '' },
-      googleTagManager: { enabled: false, containerId: '' },
-      isPlatform: false,
-    });
-  }
+      if (!tenant) {
+        return {
+          message: 'Storefront tracking not found',
+          data: {
+            googleAnalytics: { enabled: false, measurementId: '' },
+            metaPixel: { enabled: false, pixelId: '' },
+            googleTagManager: { enabled: false, containerId: '' },
+            isPlatform: false,
+          },
+        };
+      }
 
-  const merchantConfig = await TrackingConfig.findOne({ tenantId: tenant._id });
+      const [merchantConfig, subscription] = await Promise.all([
+        TrackingConfig.findOne({ tenantId: tenant._id }).lean(),
+        Subscription.findOne({ tenantId: tenant._id, status: 'active' }).populate('packageId').lean(),
+      ]);
 
-  // Verify merchant's active plan permissions before serving tracking IDs on public storefront
-  const subscription = await Subscription.findOne({ tenantId: tenant._id, status: 'active' }).populate('packageId');
-  const pkg = subscription?.packageId as any;
-  const planName = (pkg?.name || '').toLowerCase().trim();
-  const isTrial = Boolean(subscription?.isTrial);
+      // Verify merchant's active plan permissions before serving tracking IDs on public storefront
+      const pkg = subscription?.packageId as any;
+      const planName = (pkg?.name || '').toLowerCase().trim();
+      const isTrial = Boolean(subscription?.isTrial);
 
-  const allowGAandPixel = Boolean(subscription && !isTrial && (planName.includes('standard') || planName.includes('premium')));
-  const allowGTM = Boolean(subscription && !isTrial && planName.includes('premium'));
+      const allowGAandPixel = Boolean(subscription && !isTrial && (planName.includes('standard') || planName.includes('premium')));
+      const allowGTM = Boolean(subscription && !isTrial && planName.includes('premium'));
 
-  // STRICT SEPARATION: Platform tracking IDs MUST NEVER be returned for merchant storefronts!
-  ApiResponse.sendSuccess(res, 200, 'Storefront tracking retrieved', {
-    googleAnalytics: (allowGAandPixel && merchantConfig?.googleAnalytics?.enabled) ? merchantConfig.googleAnalytics : { enabled: false, measurementId: '' },
-    metaPixel: (allowGAandPixel && merchantConfig?.metaPixel?.enabled) ? merchantConfig.metaPixel : { enabled: false, pixelId: '' },
-    googleTagManager: (allowGTM && merchantConfig?.googleTagManager?.enabled) ? merchantConfig.googleTagManager : { enabled: false, containerId: '' },
-    isPlatform: false,
-    tenantId: tenant._id,
-  });
+      // STRICT SEPARATION: Platform tracking IDs MUST NEVER be returned for merchant storefronts!
+      return {
+        message: 'Storefront tracking retrieved',
+        data: {
+          googleAnalytics: (allowGAandPixel && merchantConfig?.googleAnalytics?.enabled) ? merchantConfig.googleAnalytics : { enabled: false, measurementId: '' },
+          metaPixel: (allowGAandPixel && merchantConfig?.metaPixel?.enabled) ? merchantConfig.metaPixel : { enabled: false, pixelId: '' },
+          googleTagManager: (allowGTM && merchantConfig?.googleTagManager?.enabled) ? merchantConfig.googleTagManager : { enabled: false, containerId: '' },
+          isPlatform: false,
+          tenantId: tenant._id,
+        },
+      };
+    },
+    {
+      group: 'storefront',
+      ttlSeconds: CACHE_TTL.PRODUCT_LISTING,
+    }
+  );
+
+  res.locals.cacheStatus = hit ? 'HIT' : 'MISS';
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+  ApiResponse.sendSuccess(res, 200, result.message, result.data);
 });
 
 export const TrackingController = {

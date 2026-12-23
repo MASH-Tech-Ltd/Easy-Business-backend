@@ -15,6 +15,7 @@ import { initTenantCapiCron } from './modules/analytics/tenantCapi.service';
 import { initMediaCron } from './modules/media/media.cron';
 import { validateMediaConfig } from './modules/media/providers';
 import { initResourceCron } from './modules/resource/resource.cron';
+import { initOrderAutoDeliverCron } from './modules/order/order.cron';
 import { initRedis, closeRedis } from './infrastructure/redis/redis.client';
 
 const PORT = Number(config.app.port) || 8000;
@@ -46,6 +47,7 @@ connectDatabase()
     initTenantCapiCron();
     initMediaCron();
     initResourceCron();
+    initOrderAutoDeliverCron();
 
     const shutdown = async (signal: string) => {
       console.log(`[Server] ${signal} received. Closing HTTP server and Redis...`);

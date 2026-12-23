@@ -12,9 +12,18 @@ import { ReferralService } from '../referral/referral.service';
 import { AffiliateCommissionService } from '../affiliate/services/commission.service';
 import { PlatformCapiService, PlatformTrackingUserContext } from '../analytics/platformCapi.service';
 import { ResourceAddonPurchase } from '../resource/resource.model';
+import { CacheService } from '../../services/cache/cache.service';
+import { CacheKeys } from '../../services/cache/cache.keys';
 
 
 const notifySubscriptionUpdate = async (tenantId?: string) => {
+  if (tenantId) {
+    void CacheService.delMany([
+      CacheKeys.storeMySubscription(tenantId),
+      CacheKeys.storeSubscription(tenantId),
+      CacheKeys.storeStatus(tenantId),
+    ]);
+  }
   try {
     const io = require('../../socket').getIO();
     const superAdmins = await User.find({ role: 'super_admin' });
@@ -348,6 +357,22 @@ const assignPackage = async (payload: { tenantId: string, packageId: string }): 
 };
 
 const getTenantSubscription = async (tenantId: string): Promise<ISubscription | null> => {
+  const cacheKey = CacheKeys.storeMySubscription(tenantId);
+  const { value } = await CacheService.getOrSet<ISubscription | null>(
+    cacheKey,
+    async () => {
+      return await fetchTenantSubscriptionUncached(tenantId);
+    },
+    {
+      group: 'merchant_dashboard',
+      ttlSeconds: 60,
+      shouldCache: (val) => val !== undefined,
+    }
+  );
+  return value;
+};
+
+const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubscription | null> => {
   const now = new Date();
 
   // Find all active or pending subscriptions, sorted by start date
@@ -1123,31 +1148,46 @@ const purchaseAddon = async (tenantId: string, payload: { addonId: string }): Pr
 
   await subscription.save();
 
-  const tenant = await Tenant.findById(tenantId);
-  if (tenant && tenant.ownerId) {
-    await notificationService.createNotification(
-      tenant.ownerId,
-      'ADDON_REQUESTED',
-      'Addon Requested',
-      `Your request for ${addon.name} has been received and is pending approval.`,
-      addon._id,
-      tenantId
-    );
+  // Dispatch notifications & socket updates in the background so API responds immediately
+  setImmediate(async () => {
+    try {
+      const [tenant, superAdmins] = await Promise.all([
+        Tenant.findById(tenantId).select('ownerId name domain').lean(),
+        User.find({ role: 'super_admin' }).select('_id').lean(),
+      ]);
 
-    const superAdmins = await User.find({ role: 'super_admin' });
-    for (const admin of superAdmins) {
-      await notificationService.createNotification(
-        admin._id,
-        'ADDON_REQUESTED',
-        'New Addon Request',
-        `Tenant ${tenant.name || tenant.domain || 'unknown'} has requested the addon ${addon.name}.`,
-        addon._id,
-        tenantId
-      );
+      const tasks: Promise<any>[] = [];
+      if (tenant && tenant.ownerId) {
+        tasks.push(
+          notificationService.createNotification(
+            tenant.ownerId,
+            'ADDON_REQUESTED',
+            'Addon Requested',
+            `Your request for ${addon.name} has been received and is pending approval.`,
+            addon._id,
+            tenantId
+          )
+        );
+        for (const admin of superAdmins) {
+          tasks.push(
+            notificationService.createNotification(
+              admin._id,
+              'ADDON_REQUESTED',
+              'New Addon Request',
+              `Tenant ${tenant.name || tenant.domain || 'unknown'} has requested the addon ${addon.name}.`,
+              addon._id,
+              tenantId
+            )
+          );
+        }
+      }
+      tasks.push(notifySubscriptionUpdate((subscription as any)?.tenantId?.toString()));
+      await Promise.allSettled(tasks);
+    } catch (err) {
+      console.error('Failed to dispatch purchaseAddon notifications:', err);
     }
-  }
+  });
 
-  await notifySubscriptionUpdate((subscription as any)?.tenantId?.toString());
   return subscription;
 };
 

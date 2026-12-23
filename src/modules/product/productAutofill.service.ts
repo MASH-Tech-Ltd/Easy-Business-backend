@@ -576,9 +576,6 @@ const autofillProduct = async (
     return { autofill: cached, usage, cached: true };
   }
 
-  // Check platform-wide Free Tier guardrails (RPM, TPM, RPD) before consuming merchant slot
-  const platformWindow = await reservePlatformFreeTierQuota();
-
   // Enforce monthly billing limit for purchased add-on before reserving daily slot
   if (
     entitlement.mode === 'addon_daily' &&
@@ -592,21 +589,22 @@ const autofillProduct = async (
     );
   }
 
-  // Reserve quota atomically before calling external AI provider
-  const usage =
+  // Check platform-wide guardrails, reserve merchant quota, and fetch categories in parallel
+  const [platformWindow, usage, categories] = await Promise.all([
+    reservePlatformFreeTierQuota(),
     entitlement.mode === 'subscription_free'
-      ? await reserveFreeSubscriptionSlot(tenantId, entitlement.dailyLimit)
-      : await reserveDailyUsageSlot(tenantId, entitlement.dailyLimit);
-
-  try {
-    // Fetch ONLY this merchant's active categories (strict tenant isolation)
-    const categories = await Category.find({
+      ? reserveFreeSubscriptionSlot(tenantId, entitlement.dailyLimit)
+      : reserveDailyUsageSlot(tenantId, entitlement.dailyLimit),
+    Category.find({
       tenantId: new Types.ObjectId(tenantId),
       status: 'ACTIVE',
     })
       .select('_id name')
       .limit(200)
-      .lean();
+      .lean(),
+  ]);
+
+  try {
 
     const categoryMap = new Set(categories.map((c) => String(c._id)));
     const categoryContext =

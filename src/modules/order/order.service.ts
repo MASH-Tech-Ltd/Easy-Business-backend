@@ -678,6 +678,10 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
     }
   }
 
+  if (newStatus === 'confirmed' && oldStatus !== 'confirmed') {
+    payload.confirmedAt = new Date();
+  }
+
   // Perform the update
   const result = await Order.findOneAndUpdate({ _id: id, tenantId }, payload, { returnDocument: 'after' });
 

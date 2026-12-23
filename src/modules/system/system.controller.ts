@@ -16,6 +16,9 @@ import { BackupLogModel } from "../../database/backupLog.model";
 import config from "../../config";
 import { recordAffiliateAuditLog } from "../affiliate/affiliate.utils";
 import { PlatformCapiService } from "../analytics/platformCapi.service";
+import { CacheService } from "../../services/cache/cache.service";
+import { CacheKeys } from "../../services/cache/cache.keys";
+import { CACHE_TTL } from "../../services/cache/cache.ttl";
 
 const DEFAULT_SIDEBAR_MENU: {
   id: string;
@@ -112,6 +115,14 @@ const updateGlobalSettings = asyncHandler(
       settings.maxTenants = payload.maxTenants;
     if (payload.allowRegistration !== undefined)
       settings.allowRegistration = payload.allowRegistration;
+    if (payload.autoDeliverEnabled !== undefined)
+      settings.autoDeliverEnabled = Boolean(payload.autoDeliverEnabled);
+    if (payload.autoDeliverAfterDays !== undefined) {
+      const days = Math.round(Number(payload.autoDeliverAfterDays));
+      if (Number.isFinite(days)) {
+        settings.autoDeliverAfterDays = Math.min(365, Math.max(1, days));
+      }
+    }
     if (payload.themePreviews !== undefined) {
       settings.themePreviews = {
         ...(settings.themePreviews || {}),
@@ -209,6 +220,7 @@ const updateGlobalSettings = asyncHandler(
     }
 
     await settings.save();
+    void CacheService.del(CacheKeys.platformPublicSettings());
     ApiResponse.sendSuccess(
       res,
       200,
@@ -237,57 +249,67 @@ const getThemePreviews = asyncHandler(async (req: Request, res: Response) => {
 });
 
 const getPublicSettings = asyncHandler(async (req: Request, res: Response) => {
-  let settings = await GlobalSetting.findOne();
-  if (!settings) {
-    settings = await GlobalSetting.create({});
-  } else {
-    await ensureSidebarMenuDefaults(settings);
-    await ensureDemoVideosDefaults(settings);
-  }
+  const { value: publicData, hit } = await CacheService.getOrSet(
+    CacheKeys.platformPublicSettings(),
+    async () => {
+      let settings = await GlobalSetting.findOne();
+      if (!settings) {
+        settings = await GlobalSetting.create({});
+      } else {
+        await ensureSidebarMenuDefaults(settings);
+        await ensureDemoVideosDefaults(settings);
+      }
 
-  const platformTracking = await PlatformCapiService.getPlatformConfig();
-  const metaPixel = platformTracking?.metaPixel;
-  const publicMetaPixel = {
-    enabled: Boolean(metaPixel?.enabled && metaPixel?.pixelId),
-    pixelId: metaPixel?.enabled ? metaPixel?.pixelId || "" : "",
-    capiEnabled: Boolean(metaPixel?.capiEnabled && metaPixel?.pixelId && metaPixel?.capiAccessTokenEncrypted),
-    events: {
-      PageView: metaPixel?.events?.PageView ?? true,
-      ViewContent: metaPixel?.events?.ViewContent ?? true,
-      CompleteRegistration: metaPixel?.events?.CompleteRegistration ?? true,
-      StartTrial: metaPixel?.events?.StartTrial ?? true,
-      InitiateCheckout: metaPixel?.events?.InitiateCheckout ?? true,
-      Purchase: metaPixel?.events?.Purchase ?? true,
-      Contact: metaPixel?.events?.Contact ?? true,
+      const platformTracking = await PlatformCapiService.getPlatformConfig();
+      const metaPixel = platformTracking?.metaPixel;
+      const publicMetaPixel = {
+        enabled: Boolean(metaPixel?.enabled && metaPixel?.pixelId),
+        pixelId: metaPixel?.enabled ? metaPixel?.pixelId || "" : "",
+        capiEnabled: Boolean(metaPixel?.capiEnabled && metaPixel?.pixelId && metaPixel?.capiAccessTokenEncrypted),
+        events: {
+          PageView: metaPixel?.events?.PageView ?? true,
+          ViewContent: metaPixel?.events?.ViewContent ?? true,
+          CompleteRegistration: metaPixel?.events?.CompleteRegistration ?? true,
+          StartTrial: metaPixel?.events?.StartTrial ?? true,
+          InitiateCheckout: metaPixel?.events?.InitiateCheckout ?? true,
+          Purchase: metaPixel?.events?.Purchase ?? true,
+          Contact: metaPixel?.events?.Contact ?? true,
+        },
+      };
+
+      return {
+        platformName: settings.platformName,
+        maintenanceMode: settings.maintenanceMode,
+        allowRegistration: settings.allowRegistration,
+        couriers: settings.couriers,
+        sidebarMenu: settings.sidebarMenu,
+        socialLinks: settings.socialLinks || {},
+        demoVideosMasterEnabled: settings.demoVideosMasterEnabled ?? true,
+        demoVideos: settings.demoVideos || [],
+        metaPixel: publicMetaPixel,
+        googleAnalytics: platformTracking?.googleAnalytics?.enabled
+          ? platformTracking.googleAnalytics
+          : { enabled: false, measurementId: "" },
+        googleTagManager: platformTracking?.googleTagManager?.enabled
+          ? platformTracking.googleTagManager
+          : { enabled: false, containerId: "" },
+        affiliateProgram: {
+          programEnabled: settings.affiliateSettings?.programEnabled ?? true,
+          allowAffiliateRegistration: settings.affiliateSettings?.allowAffiliateRegistration ?? true,
+          maxAffiliates: settings.affiliateSettings?.maxAffiliates ?? 500,
+          defaultCommissionRate: settings.affiliateSettings?.defaultCommissionRate ?? 30,
+          commissionDurationMonths: settings.affiliateSettings?.commissionDurationMonths ?? 6,
+          minimumWithdrawalAmount: settings.affiliateSettings?.minimumWithdrawalAmount ?? 100,
+        },
+      };
     },
-  };
-  
-  const publicData = {
-    platformName: settings.platformName,
-    maintenanceMode: settings.maintenanceMode,
-    allowRegistration: settings.allowRegistration,
-    couriers: settings.couriers,
-    sidebarMenu: settings.sidebarMenu,
-    socialLinks: settings.socialLinks || {},
-    demoVideosMasterEnabled: settings.demoVideosMasterEnabled ?? true,
-    demoVideos: settings.demoVideos || [],
-    metaPixel: publicMetaPixel,
-    googleAnalytics: platformTracking?.googleAnalytics?.enabled
-      ? platformTracking.googleAnalytics
-      : { enabled: false, measurementId: "" },
-    googleTagManager: platformTracking?.googleTagManager?.enabled
-      ? platformTracking.googleTagManager
-      : { enabled: false, containerId: "" },
-    affiliateProgram: {
-      programEnabled: settings.affiliateSettings?.programEnabled ?? true,
-      allowAffiliateRegistration: settings.affiliateSettings?.allowAffiliateRegistration ?? true,
-      maxAffiliates: settings.affiliateSettings?.maxAffiliates ?? 500,
-      defaultCommissionRate: settings.affiliateSettings?.defaultCommissionRate ?? 30,
-      commissionDurationMonths: settings.affiliateSettings?.commissionDurationMonths ?? 6,
-      minimumWithdrawalAmount: settings.affiliateSettings?.minimumWithdrawalAmount ?? 100,
-    },
-  };
-  
+    {
+      group: 'other',
+      ttlSeconds: CACHE_TTL.STORE_SETTINGS,
+    }
+  );
+
+  res.locals.cacheStatus = hit ? 'HIT' : 'MISS';
   ApiResponse.sendSuccess(res, 200, "Public settings retrieved", publicData);
 });
 

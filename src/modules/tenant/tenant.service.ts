@@ -241,17 +241,18 @@ const getAllTenants = async (
 };
 
 const getMyStore = async (tenantId: string) => {
-  const store = await Tenant.findById(tenantId).populate('ownerId', 'name email');
+  const store = await Tenant.findById(tenantId).populate('ownerId', 'name email').lean();
   if (!store) {
     throw new CustomError(404, 'Store not found');
   }
 
-  // Auto-check Cloudflare status if domain is pending
-  if (store.domainStatus === 'pending' && store.customDomain) {
-    try {
-      if (config.cloudflare.zoneId && config.cloudflare.apiToken) {
-        const bare = store.customDomain.replace(/^www\./, '').trim().toLowerCase();
-        const candidateHostnames = Array.from(new Set([store.customDomain, `www.${bare}`, bare]));
+  // Auto-check Cloudflare status in background if domain is pending (non-blocking)
+  if (store.domainStatus === 'pending' && store.customDomain && config.cloudflare.zoneId && config.cloudflare.apiToken) {
+    const customDomain = store.customDomain;
+    setImmediate(async () => {
+      try {
+        const bare = customDomain.replace(/^www\./, '').trim().toLowerCase();
+        const candidateHostnames = Array.from(new Set([customDomain, `www.${bare}`, bare]));
 
         for (const host of candidateHostnames) {
           const getRes = await axios.get(
@@ -260,21 +261,23 @@ const getMyStore = async (tenantId: string) => {
               headers: {
                 Authorization: `Bearer ${config.cloudflare.apiToken}`,
                 'Content-Type': 'application/json'
-              }
+              },
+              timeout: 4000,
             }
           );
           const cfData = getRes.data?.result?.[0];
           if (cfData && cfData.status === 'active') {
-            store.customDomain = cfData.hostname;
-            store.domainStatus = 'active';
-            await store.save();
+            await Tenant.updateOne(
+              { _id: tenantId },
+              { $set: { customDomain: cfData.hostname, domainStatus: 'active' } }
+            );
             break;
           }
         }
+      } catch (err) {
+        console.error('Failed to auto-check domain status in background', err);
       }
-    } catch (err) {
-      console.error('Failed to auto-check domain status in background', err);
-    }
+    });
   }
 
   return store;

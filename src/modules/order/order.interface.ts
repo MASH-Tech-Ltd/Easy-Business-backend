@@ -47,6 +47,8 @@ export interface IOrder extends Document {
   courierProvider?: string;
   consignmentId?: string;
   trackingUrl?: string;
+  confirmedAt?: Date;
+  autoDeliveredAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }

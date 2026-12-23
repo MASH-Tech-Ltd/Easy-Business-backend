@@ -585,14 +585,12 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
       }
     }
 
-    // Mark referral discount as used
-    try {
-      await Tenant.findByIdAndUpdate(submission.tenantId, {
+    // Mark referral discount as used in background
+    setImmediate(() => {
+      Tenant.findByIdAndUpdate(submission.tenantId, {
         $set: { 'referralDiscount.used': true },
-      });
-    } catch (err) {
-      console.error('Failed to mark referral discount used:', err);
-    }
+      }).catch((err) => console.error('Failed to mark referral discount used:', err));
+    });
   }
 
   // If subscription/package/renewal payment is rejected, also reject any pending subscription request for this tenant
@@ -611,31 +609,41 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
     }
   }
 
-  const tenant = await Tenant.findById(submission.tenantId);
-  if (tenant && tenant.ownerId) {
-    await notificationService.createNotification(
-      tenant.ownerId,
-      status === 'approved' ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
-      status === 'approved' ? 'Payment Verified' : 'Payment Verification Rejected',
-      `Your payment of ৳${submission.amount} (TrxID: ${submission.transactionId}) has been ${status}. ${adminFeedback ? 'Note: ' + adminFeedback : ''}`,
-      submission._id,
-      submission.tenantId
-    );
-  }
+  // Dispatch notification & socket events in background so admin verification responds immediately
+  setImmediate(async () => {
+    try {
+      const [tenant, superAdmins] = await Promise.all([
+        Tenant.findById(submission.tenantId).select('ownerId').lean(),
+        User.find({ role: 'super_admin' }).select('_id').lean(),
+      ]);
 
-  try {
-    const io = require('../../socket').getIO();
-    if (tenant && tenant.ownerId) {
-      io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
+      if (tenant && tenant.ownerId) {
+        await notificationService.createNotification(
+          tenant.ownerId,
+          status === 'approved' ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
+          status === 'approved' ? 'Payment Verified' : 'Payment Verification Rejected',
+          `Your payment of ৳${submission.amount} (TrxID: ${submission.transactionId}) has been ${status}. ${adminFeedback ? 'Note: ' + adminFeedback : ''}`,
+          submission._id,
+          submission.tenantId
+        );
+      }
+
+      try {
+        const io = require('../../socket').getIO();
+        if (tenant && tenant.ownerId) {
+          io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
+        }
+        if (submission.tenantId) {
+          io.to('tenant_' + submission.tenantId.toString()).emit('refresh_subscriptions');
+        }
+        for (const admin of superAdmins) {
+          io.to('user_' + admin._id.toString()).emit('refresh_subscriptions');
+        }
+      } catch {}
+    } catch (err) {
+      console.error('Failed to dispatch verifyPaymentSubmission side-effects:', err);
     }
-    if (submission.tenantId) {
-      io.to('tenant_' + submission.tenantId.toString()).emit('refresh_subscriptions');
-    }
-    const superAdmins = await User.find({ role: 'super_admin' });
-    for (const admin of superAdmins) {
-      io.to('user_' + admin._id.toString()).emit('refresh_subscriptions');
-    }
-  } catch (error) {}
+  });
 
   return submission;
 };

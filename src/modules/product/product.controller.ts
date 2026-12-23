@@ -7,15 +7,43 @@ import { SubscriptionService } from "../subscription/subscription.service";
 import CustomError from "../../helpers/CustomError";
 import { Product } from "./product.model";
 import { Subscription } from "../subscription/subscription.model";
+import { CacheInvalidation } from "../../services/cache/cache.invalidation";
+import { getIO } from "../../socket";
+
+const emitProductImagesUpdated = (
+  tenantId: string,
+  userId: string | undefined,
+  payload: { productId: string; images: any[]; title?: string }
+) => {
+  try {
+    const io = getIO();
+    if (tenantId) {
+      io.to(`tenant_${tenantId}`).emit("product_images_updated", payload);
+    } else if (userId) {
+      io.to(`user_${userId}`).emit("product_images_updated", payload);
+    }
+  } catch {}
+};
+
+const emitProductImagesFailed = (
+  tenantId: string,
+  userId: string | undefined,
+  payload: { productId: string; message: string; title?: string }
+) => {
+  try {
+    const io = getIO();
+    if (tenantId) {
+      io.to(`tenant_${tenantId}`).emit("product_images_upload_failed", payload);
+    } else if (userId) {
+      io.to(`user_${userId}`).emit("product_images_upload_failed", payload);
+    }
+  } catch {}
+};
 
 const createProduct = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = (req as any).user.tenantId;
+  const userId = (req as any).user?._id?.toString();
   req.body.tenantId = tenantId;
-
-  const activeSub = await SubscriptionService.getTenantSubscription(tenantId);
-  if (!activeSub || activeSub.status !== 'active') {
-    throw new CustomError(403, 'You do not have an active subscription. Please upgrade your plan to add products.');
-  }
 
   if (req.body.name && !req.body.title) {
     req.body.title = req.body.name;
@@ -134,25 +162,63 @@ const createProduct = asyncHandler(async (req: Request, res: Response) => {
     throw new CustomError(400, "Stock quantity must be greater than 0 when creating a product");
   }
 
-  req.body.images = [];
-  if (req.files && Array.isArray(req.files)) {
+  const pendingFilePaths: string[] = [];
+  if (req.files && Array.isArray(req.files) && req.files.length > 0) {
     if (req.files.length > 4) {
       return ApiResponse.sendError(res, 400, "You can upload a maximum of 4 images per product.");
     }
     for (const file of req.files) {
-      const uploadResult = await MediaService.uploadImage(req, file.path, {
-        tenantId,
-        kind: 'product',
-      });
-      req.body.images.push({
-        public_id: uploadResult.public_id,
-        secure_url: uploadResult.secure_url,
-        provider: uploadResult.provider,
-      });
+      if (file?.path) pendingFilePaths.push(file.path);
     }
   }
+  req.body.images = [];
 
   const result = await ProductService.createProduct(req.body);
+
+  // Upload product images in background and notify frontend via Socket.IO
+  if (pendingFilePaths.length > 0) {
+    const productId = String(result._id);
+    const productSlug = result.slug;
+    const productTitle = result.title;
+    setImmediate(async () => {
+      try {
+        const uploadResults = await Promise.all(
+          pendingFilePaths.map((filePath) =>
+            MediaService.uploadImage(null, filePath, {
+              tenantId,
+              kind: 'product',
+            })
+          )
+        );
+        const uploadedImages = uploadResults.map((uploadResult) => ({
+          public_id: uploadResult.public_id,
+          secure_url: uploadResult.secure_url,
+          provider: uploadResult.provider,
+        }));
+
+        await Product.updateOne(
+          { _id: result._id, tenantId },
+          { $set: { images: uploadedImages } }
+        );
+        void CacheInvalidation.invalidateProduct(String(tenantId), productId, productSlug);
+        void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+
+        emitProductImagesUpdated(String(tenantId), userId, {
+          productId,
+          images: uploadedImages,
+          title: productTitle,
+        });
+      } catch (err: any) {
+        console.error("Background product image upload failed:", err);
+        emitProductImagesFailed(String(tenantId), userId, {
+          productId,
+          title: productTitle,
+          message: err?.message || "Failed to upload product images",
+        });
+      }
+    });
+  }
+
   ApiResponse.sendSuccess(res, 201, "Product created successfully", result);
 });
 
@@ -321,22 +387,15 @@ const updateProduct = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
-  let newImages: any[] = [];
+  const pendingNewFilePaths: string[] = [];
   if (req.files && Array.isArray(req.files) && req.files.length > 0) {
     for (const file of req.files) {
-      const uploadResult = await MediaService.uploadImage(req, file.path, {
-        tenantId,
-        kind: 'product',
-      });
-      newImages.push({
-        public_id: uploadResult.public_id,
-        secure_url: uploadResult.secure_url,
-        provider: uploadResult.provider,
-      });
+      if (file?.path) pendingNewFilePaths.push(file.path);
     }
   }
 
-  if (req.body.existingImages !== undefined || newImages.length > 0) {
+  let verifiedExistingImagesForBg: any[] = [];
+  if (req.body.existingImages !== undefined || pendingNewFilePaths.length > 0) {
     // Fetch existing product scoped to tenantId to validate retained images (prevents foreign public_id injection)
     const existingProduct = await Product.findOne({ _id: req.params.id as string, tenantId }).select('images').lean();
     const dbImagesByUrl = new Map<string, any>();
@@ -358,43 +417,16 @@ const updateProduct = asyncHandler(async (req: Request, res: Response) => {
         verifiedExistingImages.push(match);
       }
     }
+    verifiedExistingImagesForBg = verifiedExistingImages;
 
-    let combinedImages: any[] = [];
-
-    if (imageManifest && Array.isArray(imageManifest) && imageManifest.length > 0) {
-      const existingMap = new Map<string, any>();
-      verifiedExistingImages.forEach(img => {
-        if (img && img.secure_url) {
-          existingMap.set(img.secure_url, img);
-        }
-      });
-
-      imageManifest.forEach(item => {
-        if (item.type === 'existing' && item.secure_url && existingMap.has(item.secure_url)) {
-          combinedImages.push(existingMap.get(item.secure_url));
-        } else if (item.type === 'new' && typeof item.newIndex === 'number' && newImages[item.newIndex]) {
-          combinedImages.push(newImages[item.newIndex]);
-        }
-      });
-
-      // Append any remaining verified images just in case
-      verifiedExistingImages.forEach(img => {
-        if (!combinedImages.some(ci => ci.secure_url === img.secure_url)) combinedImages.push(img);
-      });
-      newImages.forEach(img => {
-        if (!combinedImages.some(ci => ci.secure_url === img.secure_url)) combinedImages.push(img);
-      });
-    } else {
-      combinedImages = [...verifiedExistingImages, ...newImages];
-    }
-
-    if (combinedImages.length > 4) {
+    const totalExpectedCount = verifiedExistingImages.length + pendingNewFilePaths.length;
+    if (totalExpectedCount > 4) {
       return ApiResponse.sendError(res, 400, "You can upload a maximum of 4 images per product.");
     }
 
     // Identify replaced or removed images for cleanup AFTER database update succeeds
-    if (existingProduct && existingProduct.images && existingProduct.images.length > 0) {
-      const retainedPublicIds = new Set(combinedImages.map((img: any) => img.public_id).filter(Boolean));
+    if (existingProduct && existingProduct.images && existingProduct.images.length > 0 && pendingNewFilePaths.length === 0) {
+      const retainedPublicIds = new Set(verifiedExistingImages.map((img: any) => img.public_id).filter(Boolean));
       for (const oldImg of existingProduct.images) {
         if (oldImg?.public_id && !retainedPublicIds.has(oldImg.public_id)) {
           imagesToDelete.push(oldImg);
@@ -402,8 +434,8 @@ const updateProduct = asyncHandler(async (req: Request, res: Response) => {
       }
     }
 
-    // CRITICAL FIX: Strip subdocument _id so Mongoose replaces array in exact order instead of matching subdocuments by _id in old slots
-    req.body.images = combinedImages.map((img: any) => ({
+    // Keep verified existing images immediately; new images will be appended/merged in background
+    req.body.images = verifiedExistingImages.map((img: any) => ({
       public_id: img.public_id,
       secure_url: img.secure_url,
       ...(img.provider ? { provider: img.provider } : {}),
@@ -419,6 +451,83 @@ const updateProduct = asyncHandler(async (req: Request, res: Response) => {
     tenantId,
     req.body,
   );
+
+  // If new images were uploaded, process them in background and emit Socket.IO update
+  if (pendingNewFilePaths.length > 0 && result) {
+    const userId = (req as any).user?._id?.toString();
+    const productId = String(result._id);
+    const productSlug = result.slug;
+    const productTitle = result.title;
+    const manifestSnapshot = imageManifest;
+    const retainedSnapshot = verifiedExistingImagesForBg;
+
+    setImmediate(async () => {
+      try {
+        const uploadResults = await Promise.all(
+          pendingNewFilePaths.map((filePath) =>
+            MediaService.uploadImage(null, filePath, {
+              tenantId,
+              kind: 'product',
+            })
+          )
+        );
+        const newImages = uploadResults.map((uploadResult) => ({
+          public_id: uploadResult.public_id,
+          secure_url: uploadResult.secure_url,
+          provider: uploadResult.provider,
+        }));
+
+        let combinedImages: any[] = [];
+        if (manifestSnapshot && Array.isArray(manifestSnapshot) && manifestSnapshot.length > 0) {
+          const existingMap = new Map<string, any>();
+          retainedSnapshot.forEach((img) => {
+            if (img && img.secure_url) existingMap.set(img.secure_url, img);
+          });
+          manifestSnapshot.forEach((item) => {
+            if (item.type === 'existing' && item.secure_url && existingMap.has(item.secure_url)) {
+              combinedImages.push(existingMap.get(item.secure_url));
+            } else if (item.type === 'new' && typeof item.newIndex === 'number' && newImages[item.newIndex]) {
+              combinedImages.push(newImages[item.newIndex]);
+            }
+          });
+          retainedSnapshot.forEach((img) => {
+            if (!combinedImages.some((ci) => ci.secure_url === img.secure_url)) combinedImages.push(img);
+          });
+          newImages.forEach((img) => {
+            if (!combinedImages.some((ci) => ci.secure_url === img.secure_url)) combinedImages.push(img);
+          });
+        } else {
+          combinedImages = [...retainedSnapshot, ...newImages];
+        }
+
+        const finalImages = combinedImages.slice(0, 4).map((img: any) => ({
+          public_id: img.public_id,
+          secure_url: img.secure_url,
+          ...(img.provider ? { provider: img.provider } : {}),
+        }));
+
+        await Product.updateOne(
+          { _id: result._id, tenantId },
+          { $set: { images: finalImages } }
+        );
+        void CacheInvalidation.invalidateProduct(String(tenantId), productId, productSlug);
+        void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+
+        emitProductImagesUpdated(String(tenantId), userId, {
+          productId,
+          images: finalImages,
+          title: productTitle,
+        });
+      } catch (err: any) {
+        console.error("Background product image upload failed on update:", err);
+        emitProductImagesFailed(String(tenantId), userId, {
+          productId,
+          title: productTitle,
+          message: err?.message || "Failed to upload updated product images",
+        });
+      }
+    });
+  }
 
   // Delete removed old images ONLY AFTER successful database update
   if (imagesToDelete.length > 0) {

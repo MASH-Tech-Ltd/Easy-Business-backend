@@ -257,6 +257,8 @@ export interface IGlobalSettings extends Document {
   maintenanceMode: boolean;
   maxTenants: number;
   allowRegistration: boolean;
+  autoDeliverEnabled: boolean;
+  autoDeliverAfterDays: number;
   resource?: any;
   themePreviews: {
     'design-01'?: string;
@@ -337,6 +339,8 @@ const globalSettingsSchema = new Schema<IGlobalSettings>(
     maintenanceMode: { type: Boolean, default: false },
     maxTenants: { type: Number, default: 100 },
     allowRegistration: { type: Boolean, default: true },
+    autoDeliverEnabled: { type: Boolean, default: true },
+    autoDeliverAfterDays: { type: Number, default: 10 },
     // Resource & Bandwidth Management (validated by modules/resource/resource.settings.ts)
     resource: { type: Schema.Types.Mixed },
     themePreviews: {

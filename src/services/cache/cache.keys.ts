@@ -92,6 +92,10 @@ export const CacheKeys = {
     `store:${sanitizeSegment(storeId)}:product:id:${sanitizeSegment(productId)}`,
   storeProductBySlug: (storeId: string, slug: string) =>
     `store:${sanitizeSegment(storeId)}:product:slug:${hashObject({ slug: slug.trim() })}`,
+  storeTrackingConfig: (slugOrDomain: string) =>
+    `store:tracking:${sanitizeSegment(slugOrDomain.replace(/^www\./, '').toLowerCase().trim())}`,
+  storeMySubscription: (storeId: string) =>
+    `store:${sanitizeSegment(storeId)}:my-subscription`,
 
   // Dashboards (role & tenant/affiliate isolated)
   merchantDashboardSummary: (merchantStoreId: string, days: number) =>

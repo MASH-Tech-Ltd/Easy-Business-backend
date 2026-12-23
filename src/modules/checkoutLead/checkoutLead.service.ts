@@ -82,8 +82,11 @@ const trackLead = async (tenantId: string, payload: Partial<ICheckoutLead> & { l
     } else {
       // If no phone or email, we just create a new one, checking limit first.
       if (addonInfo.used >= addonInfo.limit) return null; // Limit reached
-      await deductUsage();
-      return await CheckoutLead.create({ ...cleanPayload, tenantId });
+      const [, createdLead] = await Promise.all([
+        deductUsage(),
+        CheckoutLead.create({ ...cleanPayload, tenantId }),
+      ]);
+      return createdLead;
     }
 
     existingLead = await CheckoutLead.findOne(query).sort({ createdAt: -1 });
@@ -96,8 +99,11 @@ const trackLead = async (tenantId: string, payload: Partial<ICheckoutLead> & { l
   } else {
     // Create new lead, must check limit
     if (addonInfo.used >= addonInfo.limit) return null; // Limit reached
-    await deductUsage();
-    return await CheckoutLead.create({ ...cleanPayload, tenantId });
+    const [, createdLead] = await Promise.all([
+      deductUsage(),
+      CheckoutLead.create({ ...cleanPayload, tenantId }),
+    ]);
+    return createdLead;
   }
 };
 

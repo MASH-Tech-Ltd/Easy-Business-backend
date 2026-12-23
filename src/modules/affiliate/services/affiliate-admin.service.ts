@@ -24,41 +24,64 @@ import { notificationService } from '../../notification/notification.service';
 /**
  * Section 10.1: Returns all 10 Admin Affiliate Overview Cards + Program Capacity metrics.
  */
+let adminOverviewCache: { data: any; expiresAt: number } | null = null;
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 15 * 1000;
+
 const getAdminOverviewStats = async () => {
+  if (adminOverviewCache && Date.now() < adminOverviewCache.expiresAt) {
+    return adminOverviewCache.data;
+  }
+
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
   const [
-    totalAffiliates,
-    activeAffiliates,
-    suspendedAffiliates,
-    pendingAffiliates,
-    newAffiliatesThisMonth,
-    totalReferredMerchants,
-    subscribedReferredMerchants,
-    financialTotals,
+    affiliateAgg,
+    referralAgg,
     pendingWithdrawalsCount,
     completedWithdrawalsAgg,
     globalConfig,
   ] = await Promise.all([
-    Affiliate.countDocuments(),
-    Affiliate.countDocuments({ status: 'active' }),
-    Affiliate.countDocuments({ status: { $in: ['suspended', 'deactivated'] } }),
-    Affiliate.countDocuments({ status: 'pending' }),
-    Affiliate.countDocuments({ createdAt: { $gte: startOfMonth } }),
-    AffiliateReferral.countDocuments(),
-    AffiliateReferral.countDocuments({
-      $or: [{ paymentsCount: { $gt: 0 } }, { subscriptionStatus: 'active' }],
-    }),
     Affiliate.aggregate([
       {
         $group: {
           _id: null,
+          totalAffiliates: { $sum: 1 },
+          activeAffiliates: { $sum: { $cond: [{ $eq: ['$status', 'active'] }, 1, 0] } },
+          suspendedAffiliates: {
+            $sum: { $cond: [{ $in: ['$status', ['suspended', 'deactivated']] }, 1, 0] },
+          },
+          pendingAffiliates: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+          newAffiliatesThisMonth: {
+            $sum: { $cond: [{ $gte: ['$createdAt', startOfMonth] }, 1, 0] },
+          },
           totalCommissionGenerated: { $sum: '$totalEarnings' },
           totalAvailableBalance: { $sum: '$availableBalance' },
           totalPendingCommission: { $sum: '$pendingBalance' },
           totalReservedBalance: { $sum: '$reservedBalance' },
           totalCommissionPaid: { $sum: '$totalWithdrawn' },
+        },
+      },
+    ]),
+    AffiliateReferral.aggregate([
+      {
+        $group: {
+          _id: null,
+          totalReferredMerchants: { $sum: 1 },
+          subscribedReferredMerchants: {
+            $sum: {
+              $cond: [
+                {
+                  $or: [
+                    { $gt: ['$paymentsCount', 0] },
+                    { $eq: ['$subscriptionStatus', 'active'] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
         },
       },
     ]),
@@ -76,29 +99,33 @@ const getAdminOverviewStats = async () => {
     getAffiliateGlobalConfig(),
   ]);
 
-  const fin = financialTotals[0] || {};
+  const aff = affiliateAgg[0] || {};
+  const ref = referralAgg[0] || {};
   const compW = completedWithdrawalsAgg[0] || {};
 
-  return {
-    totalAffiliates,
-    activeAffiliates,
-    suspendedAffiliates,
-    pendingAffiliates,
-    newAffiliatesThisMonth,
-    totalReferredMerchants,
-    subscribedReferredMerchants,
-    totalCommissionGenerated: round2(fin.totalCommissionGenerated || 0),
-    totalCommissionPaid: round2(fin.totalCommissionPaid || 0),
-    pendingCommission: round2(fin.totalPendingCommission || 0),
-    availableCommissionBalance: round2(fin.totalAvailableBalance || 0),
-    reservedWithdrawalBalance: round2(fin.totalReservedBalance || 0),
+  const result = {
+    totalAffiliates: aff.totalAffiliates || 0,
+    activeAffiliates: aff.activeAffiliates || 0,
+    suspendedAffiliates: aff.suspendedAffiliates || 0,
+    pendingAffiliates: aff.pendingAffiliates || 0,
+    newAffiliatesThisMonth: aff.newAffiliatesThisMonth || 0,
+    totalReferredMerchants: ref.totalReferredMerchants || 0,
+    subscribedReferredMerchants: ref.subscribedReferredMerchants || 0,
+    totalCommissionGenerated: round2(aff.totalCommissionGenerated || 0),
+    totalCommissionPaid: round2(aff.totalCommissionPaid || 0),
+    pendingCommission: round2(aff.totalPendingCommission || 0),
+    availableCommissionBalance: round2(aff.totalAvailableBalance || 0),
+    reservedWithdrawalBalance: round2(aff.totalReservedBalance || 0),
     pendingWithdrawalRequests: pendingWithdrawalsCount,
-    totalAffiliateWithdrawals: round2(compW.totalWithdrawnAmount || fin.totalCommissionPaid || 0),
+    totalAffiliateWithdrawals: round2(compW.totalWithdrawnAmount || aff.totalCommissionPaid || 0),
     totalCompletedWithdrawalsCount: compW.totalWithdrawalsCount || 0,
     maxAffiliates: Number(globalConfig.maxAffiliates ?? 500),
     allowAffiliateRegistration: Boolean(globalConfig.allowAffiliateRegistration),
     programEnabled: Boolean(globalConfig.programEnabled),
   };
+
+  adminOverviewCache = { data: result, expiresAt: Date.now() + ADMIN_OVERVIEW_CACHE_TTL_MS };
+  return result;
 };
 
 /**

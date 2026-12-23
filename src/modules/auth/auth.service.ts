@@ -700,27 +700,21 @@ const refreshToken = async (token: string) => {
     expiresIn: config.jwt.refreshExpiresIn as any,
   });
 
-  await User.updateOne(
-    { _id: user._id },
-    { $pull: { refreshTokens: { token } } }
-  );
-  
-  await User.updateOne(
-    { _id: user._id },
+  const existingTokens = Array.isArray(user.refreshTokens) ? user.refreshTokens : [];
+  const nextRefreshTokens = [
+    ...existingTokens.filter((rt) => rt.token !== token),
     {
-      $push: {
-        refreshTokens: {
-          $each: [{
-            token: newRefreshToken,
-            familyId: jwtPayload.familyId,
-            prevToken: token,
-            rotatedAt: new Date(),
-            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-          }],
-          $slice: -3
-        }
-      }
+      token: newRefreshToken,
+      familyId: jwtPayload.familyId,
+      prevToken: token,
+      rotatedAt: new Date(),
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
     }
+  ].slice(-3);
+
+  await User.updateOne(
+    { _id: user._id },
+    { $set: { refreshTokens: nextRefreshTokens } }
   );
 
   return {

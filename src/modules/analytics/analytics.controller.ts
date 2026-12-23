@@ -18,51 +18,44 @@ const recordVisit = asyncHandler(async (req: Request, res: Response) => {
     return ApiResponse.sendError(res, 400, "Missing required fields");
   }
 
-  // We consider a visit unique per tenant per session ID per 24 hours
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
-
-  const existingVisit = await StoreVisit.findOne({
-    tenantId,
-    sessionId,
-    createdAt: { $gte: startOfDay },
-  });
-
-  if (!existingVisit) {
-    await StoreVisit.create({ tenantId, sessionId });
-
-    // Also increment StoreDailyAnalytics so daily visits are recorded immediately
-    try {
-      if (mongoose.Types.ObjectId.isValid(tenantId)) {
-        const now = new Date();
-        const dateStr = now.toISOString().split('T')[0] || '';
-        await StoreDailyAnalytics.updateOne(
-          { tenantId: new mongoose.Types.ObjectId(tenantId), dateStr },
-          { $inc: { visits: 1 } },
-          { upsert: true }
-        );
-      }
-    } catch (err) {
-      console.error('Failed to increment StoreDailyAnalytics in recordVisit:', err);
-    }
-  }
-
-  // Record a Customer VisitorLog for the Super Admin Dashboard Security view
   const ip = getClientIp(req);
   const userAgent = req.headers['user-agent'] || 'Unknown';
-  const userAgentLower = userAgent.toLowerCase();
+  const cfCountry = req.headers['cf-ipcountry'] as string | undefined;
 
-  if (!isCloudflareProxyIp(ip) && !userAgentLower.includes('bot') && !userAgentLower.includes('crawler')) {
+  // Respond immediately; process DB writes & geo lookup in background
+  ApiResponse.sendSuccess(res, 200, "Visit recorded");
+
+  setImmediate(async () => {
     try {
-      const tenant = await Tenant.findById(tenantId).select('name slug customDomain domain ownerName').lean();
-      if (tenant) {
-        const storeName = tenant.name || tenant.customDomain || tenant.domain || `${tenant.slug}.masheco.com`;
-        
-        const cfCountry = req.headers['cf-ipcountry'] as string | undefined;
-        const ownerName = (tenant as any).ownerName || tenant.name || 'Storefront Visitor';
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
 
-        // Non-blocking: geo lookup (shared ip-api throttle + Cloudflare fallback) then write log
-        (async () => {
+      const existingVisit = await StoreVisit.findOne({
+        tenantId,
+        sessionId,
+        createdAt: { $gte: startOfDay },
+      }).select('_id').lean();
+
+      if (!existingVisit) {
+        await StoreVisit.create({ tenantId, sessionId });
+
+        if (mongoose.Types.ObjectId.isValid(tenantId)) {
+          const now = new Date();
+          const dateStr = now.toISOString().split('T')[0] || '';
+          await StoreDailyAnalytics.updateOne(
+            { tenantId: new mongoose.Types.ObjectId(tenantId), dateStr },
+            { $inc: { visits: 1 } },
+            { upsert: true }
+          );
+        }
+      }
+
+      const userAgentLower = userAgent.toLowerCase();
+      if (!isCloudflareProxyIp(ip) && !userAgentLower.includes('bot') && !userAgentLower.includes('crawler')) {
+        const tenant = await Tenant.findById(tenantId).select('name slug customDomain domain ownerName').lean();
+        if (tenant) {
+          const storeName = tenant.name || tenant.customDomain || tenant.domain || `${tenant.slug}.masheco.com`;
+          const ownerName = (tenant as any).ownerName || tenant.name || 'Storefront Visitor';
           let location = 'Unknown';
 
           if (canCallIpApi()) {
@@ -88,9 +81,7 @@ const recordVisit = asyncHandler(async (req: Request, res: Response) => {
                   if (loc) location = loc;
                 }
               }
-            } catch (_e) {
-              // timeout / network error — fall back to Cloudflare header
-            }
+            } catch (_e) {}
           }
 
           if (location === 'Unknown' && cfCountry && cfCountry !== 'XX') {
@@ -105,14 +96,12 @@ const recordVisit = asyncHandler(async (req: Request, res: Response) => {
             ownerName,
             location,
           });
-        })().catch(err => {
-          console.error('Failed to create Customer VisitorLog in recordVisit:', err);
-        });
+        }
       }
-    } catch (err) {}
-  }
-
-  ApiResponse.sendSuccess(res, 200, "Visit recorded");
+    } catch (err) {
+      console.error('Background recordVisit error:', err);
+    }
+  });
 });
 
 const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
@@ -733,13 +722,22 @@ const getPublicStats = asyncHandler(async (req: Request, res: Response) => {
 const trackEvents = asyncHandler(async (req: Request, res: Response) => {
   const ipAddress = getClientIp(req);
   const userAgent = req.headers['user-agent'] || 'Unknown';
+  const payload = req.body;
+  const count = Array.isArray(payload?.events) ? payload.events.length : 0;
 
-  const result = await AnalyticsService.trackEvents(req.body, {
-    ipAddress,
-    userAgent,
+  // Respond immediately for telemetry events; process bulkWrite updates in background
+  ApiResponse.sendSuccess(res, 200, 'Analytics events processed successfully', {
+    processed: count,
+    success: true,
   });
 
-  ApiResponse.sendSuccess(res, 200, 'Analytics events processed successfully', result);
+  if (count > 0) {
+    setImmediate(() => {
+      AnalyticsService.trackEvents(payload, { ipAddress, userAgent }).catch((err) => {
+        console.error('Background trackEvents error:', err);
+      });
+    });
+  }
 });
 
 const getMerchantOverview = asyncHandler(async (req: Request, res: Response) => {

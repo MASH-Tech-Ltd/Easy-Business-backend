@@ -174,9 +174,11 @@ const getActiveCategoryIds = async (tenantId: Types.ObjectId): Promise<Types.Obj
 const getStatus = asyncHandler(async (req: Request, res: Response) => {
   setStorefrontCacheHeaders(res, 20, 45);
   const tenantSlug = req.params.tenantSlug as string;
-  const query = normalizeTenantQuery(tenantSlug);
-  const tenant = await Tenant.findOne({ ...query, status: 'active' }).select('_id isOnline customDomain domainStatus').lean();
-  if (!tenant) {
+  let tenantId: Types.ObjectId;
+  try {
+    tenantId = await resolveTenant(tenantSlug);
+  } catch {
+    res.locals.cacheStatus = 'BYPASS';
     return res.status(404).json({
       success: false,
       data: {
@@ -187,27 +189,42 @@ const getStatus = asyncHandler(async (req: Request, res: Response) => {
       },
     });
   }
-  if (tenant.isOnline === false) {
-    return res.status(200).json({
-      success: true,
-      data: {
-        storeDown: true,
-        daysLeft: 0,
-        isTrial: false,
-        reason: "Store is offline",
+
+  const cacheKey = CacheKeys.storeStatus(tenantId.toString());
+  const { value: statusData, hit } = await CacheService.getOrSet<any>(
+    cacheKey,
+    async () => {
+      const [tenant, subStatus] = await Promise.all([
+        Tenant.findById(tenantId).select('isOnline customDomain domainStatus').lean(),
+        checkStoreSubscription(tenantId),
+      ]);
+      if (!tenant || tenant.isOnline === false) {
+        return {
+          storeDown: true,
+          daysLeft: 0,
+          isTrial: false,
+          reason: "Store is offline",
+          customDomain: tenant?.customDomain || null,
+          domainStatus: tenant?.domainStatus || null,
+        };
+      }
+      return {
+        ...subStatus,
         customDomain: tenant.customDomain || null,
         domainStatus: tenant.domainStatus || null,
-      },
-    });
-  }
-  const status = await checkStoreSubscription(tenant._id as Types.ObjectId);
+      };
+    },
+    {
+      group: 'storefront',
+      ttlSeconds: CACHE_TTL.STORE_STATUS,
+    }
+  );
+
+  res.locals.cacheStatus = hit ? 'HIT' : 'MISS';
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
   return res.status(200).json({
     success: true,
-    data: {
-      ...status,
-      customDomain: tenant.customDomain || null,
-      domainStatus: tenant.domainStatus || null,
-    },
+    data: statusData,
   });
 });
 
@@ -725,7 +742,7 @@ const getProductBySlug = asyncHandler(async (req: Request, res: Response) => {
     decodedSlug = slug;
   }
 
-  const cacheKey = CacheKeys.storeProductBySlug(tenantId.toString(), decodedSlug);
+  const cacheKey = CacheKeys.storeProductBySlug(tenantId.toString(), decodedSlug.trim());
   const { value: product, hit } = await CacheService.getOrSet<any>(
     cacheKey,
     async () => {
@@ -740,23 +757,25 @@ const getProductBySlug = asyncHandler(async (req: Request, res: Response) => {
         slugOrConditions.push({ _id: new Types.ObjectId(decodedSlug.trim()) });
       }
 
-      return Product.findOne({
+      const doc = await Product.findOne({
         tenantId,
         status: "ACTIVE",
         categoryId: { $in: activeCategoryIds },
         $or: slugOrConditions,
       }).populate("categoryId").lean();
+
+      // Cache a negative sentinel for missing/draft products so repeated 404 crawls don't hammer MongoDB
+      return doc || { __notFound: true };
     },
     {
       group: 'product',
       ttlSeconds: CACHE_TTL.PRODUCT_DETAIL,
-      shouldCache: (doc) => Boolean(doc),
     }
   );
 
   res.locals.cacheStatus = hit ? 'HIT' : 'MISS';
   res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
-  if (!product) {
+  if (!product || product.__notFound) {
     return ApiResponse.sendError(res, 404, "Product not found");
   }
   ApiResponse.sendSuccess(res, 200, "Product retrieved successfully", product);

@@ -18,8 +18,11 @@ const createProduct = async (payload: Partial<IProduct>): Promise<IProduct> => {
     throw new CustomError(400, 'tenantId is required to create a product');
   }
 
-  // Find the active subscription
-  const subscription = await Subscription.findOne({ tenantId, status: 'active' }).populate('packageId');
+  // Fetch active subscription and current product count in parallel
+  const [subscription, currentProductCount] = await Promise.all([
+    Subscription.findOne({ tenantId, status: 'active' }).populate('packageId').lean(),
+    Product.countDocuments({ tenantId }),
+  ]);
   if (!subscription) {
     throw new CustomError(403, 'No active subscription found. Please subscribe to a plan to continue.');
   }
@@ -27,8 +30,6 @@ const createProduct = async (payload: Partial<IProduct>): Promise<IProduct> => {
   // If packageId is null, it represents the Free Tier which has a limit of 20 products
   const productLimit = subscription.packageId ? (subscription.packageId as any).productLimit : 20;
 
-  // Check current product count
-  const currentProductCount = await Product.countDocuments({ tenantId });
   if (currentProductCount >= productLimit) {
     throw new CustomError(403, `Product limit reached. Your current plan allows up to ${productLimit} products. Please upgrade to add more.`);
   }
