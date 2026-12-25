@@ -4,6 +4,8 @@ import ApiResponse from "../../utils/apiResponse";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { MediaService } from "../media/media.service";
 import CustomError from "../../helpers/CustomError";
+import { User } from "../auth/auth.model";
+import { getIO } from "../../socket";
 
 const isValidBDPhone = (phone?: string): boolean => {
   if (!phone || !phone.trim()) return true;
@@ -35,31 +37,55 @@ const updateProfile = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
-  if (req.file) {
+  const pendingFilePath = req.file?.path;
+  if (pendingFilePath) {
     const oldUser = await UserService.getUserById(userId);
     if (oldUser && oldUser.avatar && (oldUser.avatar.public_id || oldUser.avatar.secure_url)) {
       oldAvatar = oldUser.avatar;
     }
-    
-    const uploadResult = await MediaService.uploadImage(req, req.file.path, {
-      tenantId,
-      kind: 'avatar',
-      userId,
-    });
-    req.body.avatar = {
-      public_id: uploadResult.public_id,
-      secure_url: uploadResult.secure_url,
-      provider: uploadResult.provider,
-    };
   }
 
   const result = await UserService.updateProfile(userId, req.body);
 
-  // Delete old avatar ONLY AFTER successful database update
-  if (oldAvatar && req.file) {
-    MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch(err =>
-      console.error("Failed to delete old avatar:", err)
-    );
+  if (pendingFilePath) {
+    setImmediate(async () => {
+      try {
+        const uploadResult = await MediaService.uploadImage(null, pendingFilePath, {
+          tenantId,
+          kind: 'avatar',
+          userId,
+        });
+        const uploadedAvatar = {
+          public_id: uploadResult.public_id,
+          secure_url: uploadResult.secure_url,
+          provider: uploadResult.provider,
+        };
+        await User.updateOne({ _id: userId }, { $set: { avatar: uploadedAvatar } });
+
+        if (oldAvatar) {
+          MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch(err =>
+            console.error("Failed to delete old avatar:", err)
+          );
+        }
+
+        try {
+          const io = getIO();
+          io.to(`user_${String(userId)}`).emit('user_avatar_updated', {
+            userId: String(userId),
+            avatar: uploadedAvatar,
+          });
+        } catch {}
+      } catch (err: any) {
+        console.error('Background user avatar upload failed:', err);
+        try {
+          const io = getIO();
+          io.to(`user_${String(userId)}`).emit('user_avatar_upload_failed', {
+            userId: String(userId),
+            message: err?.message || 'Failed to upload profile avatar',
+          });
+        } catch {}
+      }
+    });
   }
 
   ApiResponse.sendSuccess(res, 200, "Profile updated successfully", result);

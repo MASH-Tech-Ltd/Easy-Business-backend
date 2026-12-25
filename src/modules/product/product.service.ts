@@ -72,14 +72,39 @@ const getMyProducts = async (tenantId: string, query: any): Promise<{ data: IPro
   const safeSortBy = ALLOWED_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
   sortCondition[safeSortBy] = sortOrder === 'asc' ? 1 : -1;
 
-  const [data, total] = await Promise.all([
+  const tenantObjId = new Types.ObjectId(tenantId);
+  const [data, total, statsAgg] = await Promise.all([
     Product.find(filter)
       .populate('categoryId')
       .sort(sortCondition)
       .skip(skip)
       .limit(limit),
-    Product.countDocuments(filter)
+    Product.countDocuments(filter),
+    Product.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          active: { $sum: { $cond: [{ $eq: ['$status', 'ACTIVE'] }, 1, 0] } },
+          lowStock: {
+            $sum: {
+              $cond: [
+                { $and: [{ $gt: [{ $ifNull: ['$stock', 0] }, 0] }, { $lte: [{ $ifNull: ['$stock', 0] }, 3] }] },
+                1,
+                0,
+              ],
+            },
+          },
+          outOfStock: {
+            $sum: { $cond: [{ $lte: [{ $ifNull: ['$stock', 0] }, 0] }, 1, 0] },
+          },
+        },
+      },
+    ]),
   ]);
+
+  const rawStats = statsAgg[0] || {};
 
   return {
     data,
@@ -88,6 +113,12 @@ const getMyProducts = async (tenantId: string, query: any): Promise<{ data: IPro
       limit,
       total,
       totalPages: Math.ceil(total / limit),
+      stats: {
+        total: rawStats.total || 0,
+        active: rawStats.active || 0,
+        lowStock: rawStats.lowStock || 0,
+        outOfStock: rawStats.outOfStock || 0,
+      },
     }
   };
 };
@@ -114,14 +145,39 @@ const getProductsByTenant = async (tenantId: string, query: any): Promise<{ data
   const safeSortBy = ALLOWED_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
   sortCondition[safeSortBy] = sortOrder === 'asc' ? 1 : -1;
 
-  const [data, total] = await Promise.all([
+  const tenantObjId = new Types.ObjectId(tenantId);
+  const [data, total, statsAgg] = await Promise.all([
     Product.find(filter)
       .populate('categoryId')
       .sort(sortCondition)
       .skip(skip)
       .limit(limit),
-    Product.countDocuments(filter)
+    Product.countDocuments(filter),
+    Product.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          active: { $sum: { $cond: [{ $eq: ['$status', 'ACTIVE'] }, 1, 0] } },
+          lowStock: {
+            $sum: {
+              $cond: [
+                { $and: [{ $gt: [{ $ifNull: ['$stock', 0] }, 0] }, { $lte: [{ $ifNull: ['$stock', 0] }, 3] }] },
+                1,
+                0,
+              ],
+            },
+          },
+          outOfStock: {
+            $sum: { $cond: [{ $lte: [{ $ifNull: ['$stock', 0] }, 0] }, 1, 0] },
+          },
+        },
+      },
+    ]),
   ]);
+
+  const rawStats = statsAgg[0] || {};
 
   return {
     data,
@@ -130,6 +186,12 @@ const getProductsByTenant = async (tenantId: string, query: any): Promise<{ data
       limit,
       total,
       totalPages: Math.ceil(total / limit),
+      stats: {
+        total: rawStats.total || 0,
+        active: rawStats.active || 0,
+        lowStock: rawStats.lowStock || 0,
+        outOfStock: rawStats.outOfStock || 0,
+      },
     }
   };
 };

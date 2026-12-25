@@ -20,9 +20,9 @@ export function invalidateStorefrontThemeCache(tenantId: string) {
   void CacheInvalidation.invalidateStoreSettings(tenantId);
 }
 
-// Helper to set public CDN / browser caching headers on responses
-const setStorefrontCacheHeaders = (res: Response, maxAge = 30, sMaxAge = 60) => {
-  res.setHeader('Cache-Control', `public, max-age=${maxAge}, s-maxage=${sMaxAge}, stale-while-revalidate=120`);
+// Prevent stale browser/CDN HTTP caching; backend Redis handles fast caching with instant invalidation
+const setStorefrontCacheHeaders = (res: Response, _maxAge = 0, _sMaxAge = 0) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 };
 
 // Build a robust $or query that matches tenant by slug OR customDomain,

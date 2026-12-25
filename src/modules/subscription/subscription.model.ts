@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { ISubscription } from './subscription.interface';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 const subscriptionSchema = new Schema<ISubscription>(
   {
@@ -39,5 +40,17 @@ const subscriptionSchema = new Schema<ISubscription>(
 );
 
 subscriptionSchema.index({ tenantId: 1, status: 1, endDate: -1 });
+
+subscriptionSchema.post('save', function (doc: any) {
+  if (doc?.tenantId) {
+    void CacheInvalidation.invalidateSubscription(String(doc.tenantId));
+  }
+});
+
+subscriptionSchema.post('findOneAndUpdate', function (doc: any) {
+  if (doc?.tenantId) {
+    void CacheInvalidation.invalidateSubscription(String(doc.tenantId));
+  }
+});
 
 export const Subscription = model<ISubscription>('Subscription', subscriptionSchema);

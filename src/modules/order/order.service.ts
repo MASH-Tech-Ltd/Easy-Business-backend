@@ -1,3 +1,4 @@
+import { Types } from 'mongoose';
 import { Order } from './order.model';
 import CustomError from '../../helpers/CustomError';
 import { IOrder } from './order.interface';
@@ -544,10 +545,23 @@ const getOrdersByTenant = async (tenantId: string, query: any = {}) => {
     }
   }
 
-  const [data, total] = await Promise.all([
+  const tenantObjId = Types.ObjectId.isValid(tenantId) ? new Types.ObjectId(tenantId) : tenantId;
+  const [data, total, statusStats] = await Promise.all([
     Order.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
-    Order.countDocuments(filter)
+    Order.countDocuments(filter),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]),
   ]);
+
+  const statusMap = new Map<string, number>();
+  let allOrdersCount = 0;
+  for (const row of statusStats) {
+    const cnt = Number(row.count || 0);
+    allOrdersCount += cnt;
+    if (row._id) statusMap.set(String(row._id), cnt);
+  }
 
   return {
     data,
@@ -556,6 +570,12 @@ const getOrdersByTenant = async (tenantId: string, query: any = {}) => {
       limit,
       total,
       totalPages: Math.ceil(total / limit),
+      stats: {
+        total: allOrdersCount,
+        pending: statusMap.get('pending') || 0,
+        confirmed: (statusMap.get('confirmed') || 0) + (statusMap.get('shipped') || 0),
+        delivered: statusMap.get('delivered') || 0,
+      },
     }
   };
 };

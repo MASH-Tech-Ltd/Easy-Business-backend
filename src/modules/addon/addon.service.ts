@@ -2,6 +2,7 @@ import { IAddon } from './addon.interface';
 import { Addon } from './addon.model';
 import { Subscription } from '../subscription/subscription.model';
 import CustomError from '../../helpers/CustomError';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 
 const notifyPackageUpdate = async () => {
@@ -16,7 +17,10 @@ const createAddon = async (payload: IAddon): Promise<IAddon> => {
   if (isExist) {
     throw new CustomError(400, 'Addon with this slug already exists');
   }
-  return await Addon.create(payload);
+  const created = await Addon.create(payload);
+  void CacheInvalidation.invalidateAllSubscriptions();
+  await notifyPackageUpdate();
+  return created;
 };
 
 const getAllAddons = async (): Promise<IAddon[]> => {
@@ -44,6 +48,7 @@ const updateAddon = async (id: string, payload: Partial<IAddon>): Promise<IAddon
       }
     );
   }
+  void CacheInvalidation.invalidateAllSubscriptions();
   await notifyPackageUpdate();
   return addon;
 };
@@ -53,6 +58,8 @@ const deleteAddon = async (id: string): Promise<void> => {
   if (!addon) {
     throw new CustomError(404, 'Addon not found');
   }
+  void CacheInvalidation.invalidateAllSubscriptions();
+  await notifyPackageUpdate();
 };
 
 export const AddonService = {

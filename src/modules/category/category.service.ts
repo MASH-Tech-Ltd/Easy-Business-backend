@@ -56,9 +56,21 @@ const getCategoriesByTenant = async (tenantId: string, query: any = {}): Promise
         filter.name = { $regex: query.search, $options: 'i' };
       }
 
-      const [data, total] = await Promise.all([
+      const [data, total, catStatsAgg, totalActiveProducts] = await Promise.all([
         Category.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
         Category.countDocuments(filter),
+        Category.aggregate([
+          { $match: { tenantId: tenantObjId } },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              active: { $sum: { $cond: [{ $eq: ['$status', 'ACTIVE'] }, 1, 0] } },
+              inactive: { $sum: { $cond: [{ $ne: ['$status', 'ACTIVE'] }, 1, 0] } },
+            },
+          },
+        ]),
+        Product.countDocuments({ tenantId: tenantObjId, status: 'ACTIVE' }),
       ]);
 
       // Single $group aggregation replaces N+1 Product.countDocuments loop
@@ -85,6 +97,8 @@ const getCategoriesByTenant = async (tenantId: string, query: any = {}): Promise
         productCount: countMap.get(String(category._id)) || 0,
       }));
 
+      const rawCatStats = catStatsAgg[0] || {};
+
       return {
         data: dataWithCounts,
         meta: {
@@ -92,6 +106,12 @@ const getCategoriesByTenant = async (tenantId: string, query: any = {}): Promise
           limit,
           total,
           totalPages: Math.ceil(total / limit),
+          stats: {
+            total: rawCatStats.total || 0,
+            active: rawCatStats.active || 0,
+            inactive: rawCatStats.inactive || 0,
+            products: totalActiveProducts || 0,
+          },
         },
       };
     },

@@ -97,10 +97,46 @@ export const CacheInvalidation = {
         keys.push(CacheKeys.tenantLookup(host));
         keys.push(CacheKeys.corsCustomDomain(host));
         keys.push(CacheKeys.storeInfo(host));
+        keys.push(CacheKeys.storeTrackingConfig(host));
       }
     }
     await CacheService.delMany(keys);
     recordCacheInvalidation('storefront', keys.length);
+  },
+
+  async invalidateSubscription(storeId: string, slugOrHosts: string[] = []): Promise<void> {
+    if (!storeId) return;
+    const keys: string[] = [
+      CacheKeys.storeMySubscription(storeId),
+      CacheKeys.storeSubscription(storeId),
+      CacheKeys.storeStatus(storeId),
+    ];
+    for (const host of slugOrHosts) {
+      if (host) {
+        keys.push(CacheKeys.storeTrackingConfig(host));
+      }
+    }
+    await Promise.all([
+      CacheService.delMany(keys),
+      scanAndDeletePrefix(`merchant:${storeId.toLowerCase()}:*`, 'merchant_dashboard'),
+      CacheService.delMany([
+        CacheKeys.adminDashboardSuperStats(),
+        CacheKeys.adminAffiliateOverview(),
+        CacheKeys.publicPlatformStats(),
+      ]),
+    ]);
+    recordCacheInvalidation('merchant_dashboard', keys.length);
+  },
+
+  async invalidateAllSubscriptions(): Promise<void> {
+    await Promise.all([
+      scanAndDeletePrefix('store:*:my-subscription', 'merchant_dashboard'),
+      scanAndDeletePrefix('store:*:subscription', 'storefront'),
+      scanAndDeletePrefix('store:*:status', 'storefront'),
+      scanAndDeletePrefix('store:tracking:*', 'storefront'),
+      scanAndDeletePrefix('admin:dashboard:*', 'admin_dashboard'),
+    ]);
+    recordCacheInvalidation('merchant_dashboard', 1);
   },
 
   async invalidateMerchantDashboard(storeId: string): Promise<void> {
