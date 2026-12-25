@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { AuthService } from './auth.service';
+import { User } from './auth.model';
 import ApiResponse from '../../utils/apiResponse';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { VisitorLog } from '../system/security.model';
@@ -142,16 +143,24 @@ const login = asyncHandler(async (req: Request, res: Response) => {
   res.cookie(rCookieName, refreshToken, COOKIE_OPTIONS);
   res.cookie(xCookieName, others.accessToken, COOKIE_OPTIONS);
 
-  // Automatically record Visitor Log entry
+  // Automatically record Visitor Log entry & update user's last login/device info
+  const clientIp = getClientIp(req);
+  const clientUA = (req.headers['user-agent'] as string) || 'Unknown';
   try {
     const roleName = isSuperAdmin ? 'Super Admin' : (others.user.role === 'tenant_admin' ? 'Merchant' : 'Customer');
-    await VisitorLog.create({
-      role: roleName,
-      ipAddress: getClientIp(req),
-      userAgent: req.headers['user-agent'] || 'Unknown',
-      storeName: (others.user as any).storeName || others.user.name || 'Platform',
-      ownerName: others.user.name || others.user.email,
-    });
+    await Promise.all([
+      VisitorLog.create({
+        role: roleName,
+        ipAddress: clientIp,
+        userAgent: clientUA,
+        storeName: (others.user as any).storeName || others.user.name || 'Platform',
+        ownerName: others.user.name || others.user.email,
+      }),
+      User.updateOne(
+        { _id: others.user._id },
+        { lastLoginAt: new Date(), lastLoginIp: clientIp, lastLoginDevice: clientUA }
+      ),
+    ]);
   } catch (err) {
     console.error('Failed to record visitor log:', err);
   }

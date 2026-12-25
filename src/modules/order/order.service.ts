@@ -29,25 +29,6 @@ const generateUniqueOrderId = async (): Promise<string> => {
 };
 
 const createOrder = async (payload: IOrder): Promise<IOrder> => {
-  // ─── PER-MERCHANT PHONE BLOCK CHECK ─────────────────────────────────────────
-  // Strictly isolated to this merchant's tenantId — other stores are unaffected.
-  const isBlockedPhone = await BlockedPhoneService.isPhoneBlockedForTenant(
-    String(payload.tenantId),
-    payload.customerPhone
-  );
-  if (isBlockedPhone) {
-    throw new CustomError(
-      403,
-      'Sorry, this phone number has been restricted from placing orders on this store.'
-    );
-  }
-
-  // ─── SECURITY: Recalculate shipping from the DB, ignore client-sent values ───
-  // Extract the shipping address parts (expected format: "street, upazila, district, division")
-  const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
-  const district = addressParts[addressParts.length - 2] || '';
-  const division = addressParts[addressParts.length - 1] || '';
-
   let couponReservation: {
     couponId: string;
     couponCode: string;
@@ -55,12 +36,28 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
   } | null = null;
 
   try {
-    // ── Step 1: Fetch real product prices from DB (prevents client price manipulation) ──
+    // ── Step 1: Run phone block check, product lookup, and theme shipping lookup in parallel ──
     const productIds = payload.items.map((item: any) => item.productId);
-    const dbProducts = await Product.find(
-      { _id: { $in: productIds }, tenantId: payload.tenantId },
-      { _id: 1, discountedPrice: 1, originalPrice: 1, stock: 1, title: 1, hasVariants: 1, variants: 1 }
-    );
+    const [isBlockedPhone, dbProducts, theme] = await Promise.all([
+      BlockedPhoneService.isPhoneBlockedForTenant(
+        String(payload.tenantId),
+        payload.customerPhone
+      ),
+      Product.find(
+        { _id: { $in: productIds }, tenantId: payload.tenantId },
+        { _id: 1, discountedPrice: 1, originalPrice: 1, stock: 1, title: 1, hasVariants: 1, variants: 1 }
+      ).lean(),
+      Theme.findOne({ tenantId: payload.tenantId })
+        .select('shippingZones defaultShippingCost')
+        .lean(),
+    ]);
+
+    if (isBlockedPhone) {
+      throw new CustomError(
+        403,
+        'Sorry, this phone number has been restricted from placing orders on this store.'
+      );
+    }
 
     // Build a map of productId → DB product doc
     const productMap = new Map<string, any>(
@@ -115,10 +112,10 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
       0
     );
 
-    // ── Step 3: Recalculate shipping from DB ────────────────────────────────────
-    const theme = await Theme.findOne({ tenantId: payload.tenantId }).select(
-      'shippingZones defaultShippingCost'
-    );
+    // ── Step 3: Recalculate shipping from pre-fetched theme ──────────────────────
+    const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
+    const district = addressParts[addressParts.length - 2] || '';
+    const division = addressParts[addressParts.length - 1] || '';
     const zones = theme?.shippingZones || [];
     const defaultCost = theme?.defaultShippingCost ?? 120;
     const { cost: trustedShippingCharge } = computeShipping(
@@ -200,71 +197,77 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
     }
   }
 
-  try {
-    const existingCustomer = await Customer.findOne({ 
-      phone: payload.customerPhone, 
-      tenantId: payload.tenantId 
-    });
-
-    if (existingCustomer) {
-      await Customer.findByIdAndUpdate(existingCustomer._id, {
-        $inc: { totalOrders: 1, totalSpent: payload.totalPrice },
-        $set: {
-          name: payload.customerName,
-          ...(payload.shippingAddress ? { address: payload.shippingAddress } : {}),
-        },
-      });
-    } else {
-      await Customer.create({
-        name: payload.customerName,
-        phone: payload.customerPhone,
-        ...(payload.shippingAddress ? { address: payload.shippingAddress } : {}),
-        tenantId: payload.tenantId,
-        totalOrders: 1,
-        totalSpent: payload.totalPrice,
-      });
-    }
-  } catch (error) {
-    console.error('Error tracking customer details:', error);
-  }
-
+  // Emit real-time order event immediately
   try {
     const io = getIO();
     io.to(`tenant_${payload.tenantId}`).emit('new_order', result);
-
-    // Create database notification for the merchant (online -> socket, offline -> FCM)
-    const tenantAdmin = await User.findOne({ tenantId: payload.tenantId, role: 'tenant_admin' });
-    if (tenantAdmin) {
-      await notificationService.createNotification(
-        tenantAdmin._id,
-        'NEW_ORDER',
-        'New Order Received',
-        `Order from ${payload.customerName} for ${payload.totalPrice} BDT`,
-        result._id,
-        payload.tenantId
-      );
-    }
-
-    // If merchant is offline, send BulkSMSBD alert (fire-and-forget)
-    SmsService.notifyOfflineMerchantOnNewOrder({
-      tenantId: String(payload.tenantId),
-      orderId: String(result._id),
-      customerName: payload.customerName,
-      totalPrice: Number(payload.totalPrice || 0),
-      tenantAdminId: tenantAdmin?._id ? String(tenantAdmin._id) : null,
-    }).catch((err) => console.error('[SMS] Offline order alert error:', err));
   } catch (error) {
     console.error('Socket emit error for new_order:', error);
   }
 
-  // Authoritatively dispatch Merchant Meta Conversions API (CAPI) Purchase event
-  try {
-    TenantCapiService.trackTenantOrderPurchase(result, (payload as any).trackingContext).catch((err) => {
-      console.error('[TenantCAPI] Order purchase tracking error:', err);
-    });
-  } catch (capiErr) {
-    // Non-fatal tracking error
-  }
+  // Non-critical post-order tasks (customer upsert, notification/FCM, offline SMS, CAPI) run in background
+  setImmediate(async () => {
+    try {
+      const existingCustomer = await Customer.findOne({
+        phone: payload.customerPhone,
+        tenantId: payload.tenantId,
+      }).select('_id').lean();
+
+      if (existingCustomer) {
+        await Customer.updateOne(
+          { _id: existingCustomer._id },
+          {
+            $inc: { totalOrders: 1, totalSpent: payload.totalPrice },
+            $set: {
+              name: payload.customerName,
+              ...(payload.shippingAddress ? { address: payload.shippingAddress } : {}),
+            },
+          }
+        );
+      } else {
+        await Customer.create({
+          name: payload.customerName,
+          phone: payload.customerPhone,
+          ...(payload.shippingAddress ? { address: payload.shippingAddress } : {}),
+          tenantId: payload.tenantId,
+          totalOrders: 1,
+          totalSpent: payload.totalPrice,
+        });
+      }
+    } catch (error) {
+      console.error('Error tracking customer details:', error);
+    }
+
+    try {
+      const tenantAdmin = await User.findOne({ tenantId: payload.tenantId, role: 'tenant_admin' }).select('_id').lean();
+      if (tenantAdmin) {
+        await notificationService.createNotification(
+          tenantAdmin._id,
+          'NEW_ORDER',
+          'New Order Received',
+          `Order from ${payload.customerName} for ${payload.totalPrice} BDT`,
+          result._id,
+          payload.tenantId
+        );
+      }
+
+      SmsService.notifyOfflineMerchantOnNewOrder({
+        tenantId: String(payload.tenantId),
+        orderId: String(result._id),
+        customerName: payload.customerName,
+        totalPrice: Number(payload.totalPrice || 0),
+        tenantAdminId: tenantAdmin?._id ? String(tenantAdmin._id) : null,
+      }).catch((err) => console.error('[SMS] Offline order alert error:', err));
+    } catch (error) {
+      console.error('Background order notification error:', error);
+    }
+
+    try {
+      TenantCapiService.trackTenantOrderPurchase(result, (payload as any).trackingContext).catch((err) => {
+        console.error('[TenantCAPI] Order purchase tracking error:', err);
+      });
+    } catch {}
+  });
 
   return result;
 };
@@ -666,33 +669,35 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
     }
   }
 
-  // 1. Revert old stock if the order was completed AND (it is now cancelled/pending OR the items are changing)
+  // 1. Revert old stock in parallel if the order was completed AND (it is now cancelled/pending OR the items are changing)
   if (isOldCompleted && (!isNewCompleted || itemsChanged)) {
     try {
-      for (const item of order.items) {
-        let updateRes: any = null;
-        if (item.variantId) {
-          updateRes = await Product.updateOne(
-            { _id: item.productId, 'variants._id': item.variantId } as any,
-            { $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, salesCount: -item.quantity } } as any
-          );
-        } else if (item.color || item.size) {
-          const varQuery: any = { _id: item.productId };
-          if (item.color) varQuery['variants.color'] = item.color;
-          if (item.size) varQuery['variants.size'] = item.size;
-          updateRes = await Product.updateOne(
-            varQuery,
-            { $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, salesCount: -item.quantity } } as any
-          );
-        }
+      await Promise.all(
+        order.items.map(async (item) => {
+          let updateRes: any = null;
+          if (item.variantId) {
+            updateRes = await Product.updateOne(
+              { _id: item.productId, 'variants._id': item.variantId } as any,
+              { $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, salesCount: -item.quantity } } as any
+            );
+          } else if (item.color || item.size) {
+            const varQuery: any = { _id: item.productId };
+            if (item.color) varQuery['variants.color'] = item.color;
+            if (item.size) varQuery['variants.size'] = item.size;
+            updateRes = await Product.updateOne(
+              varQuery,
+              { $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, salesCount: -item.quantity } } as any
+            );
+          }
 
-        // If no variant matched/updated (e.g. non-variant item or variant was deleted), update base product
-        if (!updateRes || updateRes.matchedCount === 0) {
-          await Product.findByIdAndUpdate(item.productId, {
-            $inc: { salesCount: -item.quantity, stock: item.quantity }
-          });
-        }
-      }
+          if (!updateRes || updateRes.matchedCount === 0) {
+            await Product.updateOne(
+              { _id: item.productId },
+              { $inc: { salesCount: -item.quantity, stock: item.quantity } }
+            );
+          }
+        })
+      );
     } catch (e) {
       console.error("Error reverting product counts:", e);
     }
@@ -718,76 +723,83 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
     }
   }
 
-  // 2. Apply new stock if the order is now completed AND (it was previously not completed OR the items changed)
+  // 2. Apply new stock in parallel if the order is now completed AND (it was previously not completed OR the items changed)
   if (result && isNewCompleted && (!isOldCompleted || itemsChanged)) {
     try {
       const deductedProductIds = new Set<string>();
-      for (const item of result.items) {
-        let updateRes: any = null;
-        if (item.variantId) {
-          updateRes = await Product.updateOne(
-            { _id: item.productId, 'variants._id': item.variantId } as any,
-            { $inc: { 'variants.$.stock': -item.quantity, stock: -item.quantity, salesCount: item.quantity } } as any
-          );
-        } else if (item.color || item.size) {
-          const varQuery: any = { _id: item.productId };
-          if (item.color) varQuery['variants.color'] = item.color;
-          if (item.size) varQuery['variants.size'] = item.size;
-          updateRes = await Product.updateOne(
-            varQuery,
-            { $inc: { 'variants.$.stock': -item.quantity, stock: -item.quantity, salesCount: item.quantity } } as any
-          );
-        }
+      await Promise.all(
+        result.items.map(async (item) => {
+          let updateRes: any = null;
+          if (item.variantId) {
+            updateRes = await Product.updateOne(
+              { _id: item.productId, 'variants._id': item.variantId } as any,
+              { $inc: { 'variants.$.stock': -item.quantity, stock: -item.quantity, salesCount: item.quantity } } as any
+            );
+          } else if (item.color || item.size) {
+            const varQuery: any = { _id: item.productId };
+            if (item.color) varQuery['variants.color'] = item.color;
+            if (item.size) varQuery['variants.size'] = item.size;
+            updateRes = await Product.updateOne(
+              varQuery,
+              { $inc: { 'variants.$.stock': -item.quantity, stock: -item.quantity, salesCount: item.quantity } } as any
+            );
+          }
 
-        // If no variant matched/updated, update base product
-        if (!updateRes || updateRes.matchedCount === 0) {
-          await Product.findByIdAndUpdate(item.productId, {
-            $inc: { salesCount: item.quantity, stock: -item.quantity }
-          });
-        }
+          if (!updateRes || updateRes.matchedCount === 0) {
+            await Product.updateOne(
+              { _id: item.productId },
+              { $inc: { salesCount: item.quantity, stock: -item.quantity } }
+            );
+          }
 
-        if (item.productId) {
-          deductedProductIds.add(String(item.productId));
-        }
-      }
+          if (item.productId) {
+            deductedProductIds.add(String(item.productId));
+          }
+        })
+      );
 
-      // Notify merchant if any deducted product's stock dropped below 2 (0 or 1 remaining)
+      // Notify merchant in background if any deducted product's stock dropped below 2 (0 or 1 remaining)
       if (deductedProductIds.size > 0) {
-        try {
-          const [lowStockProducts, tenantAdmin] = await Promise.all([
-            Product.find({
-              _id: { $in: Array.from(deductedProductIds) },
-              stock: { $lt: 2 },
-            })
-              .select('_id title sku stock')
-              .lean(),
-            User.findOne({ tenantId, role: 'tenant_admin' }).select('_id').lean(),
-          ]);
+        const orderRef = String(result._id).slice(-6).toUpperCase();
+        const pidList = Array.from(deductedProductIds);
+        setImmediate(async () => {
+          try {
+            const [lowStockProducts, tenantAdmin] = await Promise.all([
+              Product.find({
+                _id: { $in: pidList },
+                stock: { $lt: 2 },
+              })
+                .select('_id title sku stock')
+                .lean(),
+              User.findOne({ tenantId, role: 'tenant_admin' }).select('_id').lean(),
+            ]);
 
-          if (tenantAdmin && lowStockProducts.length > 0) {
-            const orderRef = String(result._id).slice(-6).toUpperCase();
-            for (const prod of lowStockProducts) {
-              const remainingStock = Math.max(0, Number(prod.stock || 0));
-              const skuInfo = prod.sku ? ` (SKU: ${prod.sku})` : '';
-              const title = remainingStock === 0 ? 'Out of Stock Alert' : 'Low Stock Alert';
-              const message =
-                remainingStock === 0
-                  ? `${prod.title}${skuInfo} is now out of stock (0 left) after confirming Order #${orderRef}.`
-                  : `${prod.title}${skuInfo} is running low — only ${remainingStock} left in stock after confirming Order #${orderRef}.`;
+            if (tenantAdmin && lowStockProducts.length > 0) {
+              await Promise.all(
+                lowStockProducts.map((prod: any) => {
+                  const remainingStock = Math.max(0, Number(prod.stock || 0));
+                  const skuInfo = prod.sku ? ` (SKU: ${prod.sku})` : '';
+                  const title = remainingStock === 0 ? 'Out of Stock Alert' : 'Low Stock Alert';
+                  const message =
+                    remainingStock === 0
+                      ? `${prod.title}${skuInfo} is now out of stock (0 left) after confirming Order #${orderRef}.`
+                      : `${prod.title}${skuInfo} is running low — only ${remainingStock} left in stock after confirming Order #${orderRef}.`;
 
-              await notificationService.createNotification(
-                tenantAdmin._id,
-                'LOW_STOCK',
-                title,
-                message,
-                prod._id,
-                tenantId
+                  return notificationService.createNotification(
+                    tenantAdmin._id,
+                    'LOW_STOCK',
+                    title,
+                    message,
+                    prod._id,
+                    tenantId
+                  );
+                })
               );
             }
+          } catch (notifyErr) {
+            console.error('Failed to create low stock notification:', notifyErr);
           }
-        } catch (notifyErr) {
-          console.error('Failed to create low stock notification:', notifyErr);
-        }
+        });
       }
     } catch (e) {
       console.error("Error updating product counts:", e);

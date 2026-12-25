@@ -481,38 +481,54 @@ const getSecondaryConnection = async (): Promise<mongoose.Connection | null> => 
 };
 
 const getDatabaseStats = asyncHandler(async (req: Request, res: Response) => {
+  const cacheKey = "system:database:stats";
+  if (req.query.refresh !== "true") {
+    const cached = await CacheService.get<any>(cacheKey, { group: "other" });
+    if (cached) {
+      return ApiResponse.sendSuccess(res, 200, "Database stats retrieved", cached);
+    }
+  }
+
   const db = mongoose.connection.db;
   let primaryStats: any = {};
   let primaryCollections = 0;
   let rawCols: any[] = [];
   let rawBackupCols: any[] = [];
   let missingInBackup: string[] = [];
-
-  if (db) {
-    try {
-      primaryStats = await db.command({ dbStats: 1 });
-      rawCols = await db.listCollections().toArray();
-      const userCollections = rawCols.filter((c: any) => !c.name.startsWith("system."));
-      primaryCollections = userCollections.length;
-    } catch (e: any) {
-      console.error("[Primary DB Stats] Error:", e.message);
-    }
-  }
-
-  // Backup / Secondary Database Stats
   let backupStats: any = {};
   let backupCollections = 0;
-  let secondaryConn: mongoose.Connection | null = null;
+
+  const [primaryRes, secondaryConn] = await Promise.all([
+    db
+      ? Promise.all([db.command({ dbStats: 1 }), db.listCollections().toArray()]).catch((e: any) => {
+          console.error("[Primary DB Stats] Error:", e.message);
+          return null;
+        })
+      : Promise.resolve(null),
+    getSecondaryConnection().catch((secErr: any) => {
+      console.warn("[Backup DB Stats] Error connecting secondary:", secErr.message);
+      return null;
+    }),
+  ]);
+
+  if (primaryRes) {
+    primaryStats = primaryRes[0] || {};
+    rawCols = primaryRes[1] || [];
+    primaryCollections = rawCols.filter((c: any) => !c.name.startsWith("system.")).length;
+  }
+
   try {
-    secondaryConn = await getSecondaryConnection();
     if (secondaryConn && secondaryConn.db) {
-      backupStats = await secondaryConn.db.command({ dbStats: 1 });
-      rawBackupCols = await secondaryConn.db.listCollections().toArray();
+      const [bStats, bCols] = await Promise.all([
+        secondaryConn.db.command({ dbStats: 1 }),
+        secondaryConn.db.listCollections().toArray(),
+      ]);
+      backupStats = bStats;
+      rawBackupCols = bCols;
       const primaryColls = rawCols.filter((c: any) => !c.name.startsWith("system.")).map((c: any) => c.name);
       const backupColls = rawBackupCols.filter((c: any) => !c.name.startsWith("system.")).map((c: any) => c.name);
       missingInBackup = primaryColls.filter((c: string) => !backupColls.includes(c));
 
-      // Auto-heal missing backuplogs on secondary if that's the only difference
       if (missingInBackup.includes("backuplogs") && db) {
         try {
           const logs = await db.collection("backuplogs").find({}).toArray();
@@ -520,15 +536,18 @@ const getDatabaseStats = asyncHandler(async (req: Request, res: Response) => {
             const secColl = secondaryConn.db.collection("backuplogs");
             await secColl.deleteMany({});
             await secColl.insertMany(logs, { ordered: false });
-            backupStats = await secondaryConn.db.command({ dbStats: 1 });
-            rawBackupCols = await secondaryConn.db.listCollections().toArray();
+            const [reStats, reCols] = await Promise.all([
+              secondaryConn.db.command({ dbStats: 1 }),
+              secondaryConn.db.listCollections().toArray(),
+            ]);
+            backupStats = reStats;
+            rawBackupCols = reCols;
             missingInBackup = primaryColls.filter((c: string) => !rawBackupCols.map((x: any) => x.name).includes(c));
           }
         } catch (_) {}
       }
 
-      const userBackupCols = rawBackupCols.filter((c: any) => !c.name.startsWith("system."));
-      backupCollections = userBackupCols.length;
+      backupCollections = rawBackupCols.filter((c: any) => !c.name.startsWith("system.")).length;
     }
   } catch (secErr: any) {
     console.warn("[Backup DB Stats] Error querying secondary stats:", secErr.message);
@@ -574,6 +593,7 @@ const getDatabaseStats = asyncHandler(async (req: Request, res: Response) => {
     backupDb: backupData,
   };
 
+  await CacheService.set(cacheKey, responseData, { ttlSeconds: 30, group: "other" });
   ApiResponse.sendSuccess(res, 200, "Database stats retrieved", responseData);
 });
 

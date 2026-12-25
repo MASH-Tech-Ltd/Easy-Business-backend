@@ -31,7 +31,10 @@ const userSchema = new Schema<IUser>(
     twoFactorSecret: { type: String, select: false },
     twoFactorTempSecret: { type: String, select: false },
     twoFactorRecoveryCodes: [{ type: String, select: false }],
-    fcmTokens: { type: [String], default: [], select: false }
+    fcmTokens: { type: [String], default: [], select: false },
+    lastLoginAt: { type: Date },
+    lastLoginIp: { type: String },
+    lastLoginDevice: { type: String }
   },
   {
     timestamps: true,

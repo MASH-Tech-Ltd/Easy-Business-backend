@@ -10,7 +10,9 @@ import { getClientIp, isCloudflareProxyIp } from "../../utils/ipHelper";
 import { canCallIpApi } from "../../middleware/visitorTracking.middleware";
 import ApiResponse from "../../utils/apiResponse";
 import { asyncHandler } from "../../utils/asyncHandler";
+import { CacheService } from "../../services/cache/cache.service";
 const mongoose = require("mongoose");
+let previousSystemLoadSample: number | null = null;
 
 const recordVisit = asyncHandler(async (req: Request, res: Response) => {
   const { tenantId, sessionId } = req.body;
@@ -107,95 +109,109 @@ const recordVisit = asyncHandler(async (req: Request, res: Response) => {
 const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = (req as any).user.tenantId;
   const days = parseInt(req.query.days as string) || 30;
+  const cacheKey = `analytics:dashboard-stats:${String(tenantId)}:${days}`;
+  const cached = await CacheService.get<any>(cacheKey, { group: 'other' });
+  if (cached) {
+    return ApiResponse.sendSuccess(res, 200, "Dashboard stats retrieved", cached);
+  }
 
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - days);
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const tenantObjId = new mongoose.Types.ObjectId(tenantId);
 
-  // Totals based on timeframe
-  const totalOrders = await Order.countDocuments({
-    tenantId,
-    createdAt: { $gte: startDate },
-  });
+  const { Product } = require("../product/product.model");
+  const { Category } = require("../category/category.model");
 
-  // Total customers can just be all-time for the tenant, or created in timeframe
-  const totalCustomers = await Customer.countDocuments({ tenantId });
-
-  const revenueResult = await Order.aggregate([
-    {
-      $match: {
-        tenantId: new mongoose.Types.ObjectId(tenantId),
-        createdAt: { $gte: startDate },
-        status: "delivered",
+  const [
+    totalOrders,
+    totalCustomers,
+    revenueResult,
+    totalVisits,
+    orders,
+    todayRevenueResult,
+    topProducts,
+    salesByCategoryAgg,
+    recentOrders,
+    orderStatusAgg,
+    topCustomers,
+  ] = await Promise.all([
+    Order.countDocuments({ tenantId, createdAt: { $gte: startDate } }),
+    Customer.countDocuments({ tenantId }),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjId, createdAt: { $gte: startDate }, status: "delivered" } },
+      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
+    ]),
+    StoreVisit.countDocuments({ tenantId, createdAt: { $gte: startDate } }),
+    Order.find({ tenantId, createdAt: { $gte: startDate } })
+      .select("createdAt status totalPrice")
+      .sort({ createdAt: 1 })
+      .lean(),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjId, createdAt: { $gte: startOfToday }, status: "delivered" } },
+      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
+    ]),
+    Product.find({ tenantId })
+      .sort({ salesCount: -1 })
+      .limit(5)
+      .select("title name salesCount discountedPrice price images image")
+      .lean(),
+    Product.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      { $group: { _id: "$categoryId", sales: { $sum: "$salesCount" } } },
+    ]),
+    Order.find({ tenantId }).sort({ createdAt: -1 }).limit(5).lean(),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjId, createdAt: { $gte: startDate } } },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjId, createdAt: { $gte: startDate }, status: "delivered" } },
+      {
+        $group: {
+          _id: "$customerPhone",
+          name: { $first: "$customerName" },
+          totalSpent: { $sum: "$totalPrice" },
+          ordersCount: { $sum: 1 },
+        },
       },
-    },
-    { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
+      { $sort: { totalSpent: -1 } },
+      { $limit: 5 },
+    ]),
   ]);
-  const totalRevenue =
-    revenueResult.length > 0 ? revenueResult[0].totalRevenue : 0;
 
-  // Get total unique visits in this timeframe
-  const totalVisits = await StoreVisit.countDocuments({
-    tenantId,
-    createdAt: { $gte: startDate },
-  });
+  const totalRevenue = revenueResult.length > 0 ? revenueResult[0].totalRevenue : 0;
   let conversionRate = 0;
   if (totalVisits > 0) {
     conversionRate = parseFloat(((totalOrders / totalVisits) * 100).toFixed(2));
-    if (conversionRate > 100) conversionRate = 100; // Cap at 100%
+    if (conversionRate > 100) conversionRate = 100;
   }
 
-  // Compute chart data dynamically
-  const orders = await Order.find({
-    tenantId,
-    createdAt: { $gte: startDate },
-  }).sort({ createdAt: 1 });
-
-  const chartDataMap: Record<
-    string,
-    { name: string; revenue: number; orders: number }
-  > = {};
-
-  // Pre-fill dates to ensure continuous chart lines even on days with 0 sales
+  const chartDataMap: Record<string, { name: string; revenue: number; orders: number }> = {};
   for (let i = days - 1; i >= 0; i--) {
     const d = new Date();
     d.setDate(d.getDate() - i);
-    let dateStr;
-    if (days <= 30) {
-      dateStr = d.toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-      });
-    } else {
-      dateStr = d.toLocaleDateString("en-US", {
-        month: "short",
-        year: "numeric",
-      });
-    }
+    const dateStr =
+      days <= 30
+        ? d.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+        : d.toLocaleDateString("en-US", { month: "short", year: "numeric" });
     if (!chartDataMap[dateStr]) {
       chartDataMap[dateStr] = { name: dateStr, revenue: 0, orders: 0 };
     }
   }
 
-  orders.forEach((order) => {
-    let dateStr;
-    if (days <= 30) {
-      dateStr = new Date(order.createdAt).toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-      });
-    } else {
-      dateStr = new Date(order.createdAt).toLocaleDateString("en-US", {
-        month: "short",
-        year: "numeric",
-      });
-    }
+  orders.forEach((order: any) => {
+    const dateStr =
+      days <= 30
+        ? new Date(order.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })
+        : new Date(order.createdAt).toLocaleDateString("en-US", { month: "short", year: "numeric" });
 
     let currentData = chartDataMap[dateStr];
     if (!currentData) {
       currentData = { name: dateStr, revenue: 0, orders: 0 };
       chartDataMap[dateStr] = currentData;
     }
-
     currentData.orders += 1;
     if (order.status?.toLowerCase() === "delivered") {
       currentData.revenue += order.totalPrice;
@@ -203,114 +219,33 @@ const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
   });
 
   const chartData = Object.values(chartDataMap);
+  const todaySales = todayRevenueResult.length > 0 ? todayRevenueResult[0].totalRevenue : 0;
 
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const todayRevenueResult = await Order.aggregate([
-    {
-      $match: {
-        tenantId: new mongoose.Types.ObjectId(tenantId),
-        createdAt: { $gte: startOfToday },
-        status: "delivered",
-      },
-    },
-    { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
-  ]);
-  const todaySales =
-    todayRevenueResult.length > 0 ? todayRevenueResult[0].totalRevenue : 0;
-
-  const { Product } = require("../product/product.model");
-  const { Category } = require("../category/category.model");
-
-  const topProducts = await Product.find({ tenantId })
-    .sort({ salesCount: -1 })
-    .limit(5)
-    .select("title name salesCount discountedPrice price images image")
-    .lean();
-
-  const salesByCategoryAgg = await Product.aggregate([
-    { $match: { tenantId: new mongoose.Types.ObjectId(tenantId) } },
-    { $group: { _id: "$categoryId", sales: { $sum: "$salesCount" } } },
-  ]);
-
-  const categoryIds = salesByCategoryAgg.map((s: any) => s._id);
-  const categories = await Category.find({ _id: { $in: categoryIds } }).lean();
+  const categoryIds = salesByCategoryAgg.map((s: any) => s._id).filter(Boolean);
+  const categories = categoryIds.length > 0
+    ? await Category.find({ _id: { $in: categoryIds } }).select("_id name").lean()
+    : [];
   const salesByCategory = salesByCategoryAgg
     .map((s: any) => {
-      const cat = categories.find(
-        (c: any) => c._id.toString() === s._id?.toString(),
-      );
-      return {
-        name: cat ? cat.name : "Uncategorized",
-        value: s.sales,
-      };
+      const cat = categories.find((c: any) => c._id.toString() === s._id?.toString());
+      return { name: cat ? cat.name : "Uncategorized", value: s.sales };
     })
     .filter((s: any) => s.value > 0);
 
-  // If no sales yet, provide dummy data for category pie chart to show something
   const finalSalesByCategory =
-    salesByCategory.length > 0
-      ? salesByCategory
-      : [{ name: "No Sales", value: 1 }];
+    salesByCategory.length > 0 ? salesByCategory : [{ name: "No Sales", value: 1 }];
 
-  // Fetch recent orders
-  const recentOrders = await Order.find({ tenantId })
-    .sort({ createdAt: -1 })
-    .limit(5)
-    .lean();
-
-  // Order Status Breakdown
-  const orderStatusAgg = await Order.aggregate([
-    {
-      $match: {
-        tenantId: new mongoose.Types.ObjectId(tenantId),
-        createdAt: { $gte: startDate },
-      },
-    },
-    { $group: { _id: "$status", count: { $sum: 1 } } },
-  ]);
-
-  const allStatuses = [
-    "pending",
-    "confirmed",
-    "shipped",
-    "delivered",
-    "cancelled",
-  ];
+  const allStatuses = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
   const orderStatusBreakdown = allStatuses.map((status) => {
-    const found = orderStatusAgg.find(
-      (s) => (s._id || "pending").toLowerCase() === status,
-    );
+    const found = orderStatusAgg.find((s) => (s._id || "pending").toLowerCase() === status);
     return { name: status, value: found ? found.count : 0 };
   });
 
-  // Average Order Value (based on delivered orders since revenue is based on delivered)
-  const deliveredStatusObj = orderStatusAgg.find(s => (s._id || "pending").toLowerCase() === "delivered");
+  const deliveredStatusObj = orderStatusAgg.find((s) => (s._id || "pending").toLowerCase() === "delivered");
   const deliveredOrdersCount = deliveredStatusObj ? deliveredStatusObj.count : 0;
   const averageOrderValue = deliveredOrdersCount > 0 ? totalRevenue / deliveredOrdersCount : 0;
 
-  // Top Customers
-  const topCustomers = await Order.aggregate([
-    {
-      $match: {
-        tenantId: new mongoose.Types.ObjectId(tenantId),
-        createdAt: { $gte: startDate },
-        status: "delivered",
-      },
-    },
-    {
-      $group: {
-        _id: "$customerPhone",
-        name: { $first: "$customerName" },
-        totalSpent: { $sum: "$totalPrice" },
-        ordersCount: { $sum: 1 },
-      },
-    },
-    { $sort: { totalSpent: -1 } },
-    { $limit: 5 },
-  ]);
-
-  ApiResponse.sendSuccess(res, 200, "Dashboard stats retrieved", {
+  const responsePayload = {
     totalOrders,
     totalCustomers,
     totalRevenue,
@@ -324,7 +259,10 @@ const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
     orderStatusBreakdown,
     averageOrderValue,
     topCustomers,
-  });
+  };
+
+  await CacheService.set(cacheKey, responsePayload, { ttlSeconds: 60, group: 'other' });
+  ApiResponse.sendSuccess(res, 200, "Dashboard stats retrieved", responsePayload);
 });
 
 const getDashboardSummary = asyncHandler(
@@ -332,6 +270,7 @@ const getDashboardSummary = asyncHandler(
     const tenantId = (req as any).user.tenantId;
     const days = parseInt(req.query.days as string) || 7;
     const mongoose = require("mongoose");
+let previousSystemLoadSample: number | null = null;
 
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - days);
@@ -678,18 +617,75 @@ const getSuperAdminStats = asyncHandler(async (req: Request, res: Response) => {
   // Since os.loadavg() is often 0 on Windows, we'll use memory usage for a realistic cross-platform load metric
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
-  const systemLoad = Math.round(((totalMem - freeMem) / totalMem) * 100);
+  const usedMem = totalMem - freeMem;
+  const systemLoad = Math.round((usedMem / totalMem) * 100);
+  const usedMemGB = (usedMem / (1024 * 1024 * 1024)).toFixed(1);
+  const totalMemGB = (totalMem / (1024 * 1024 * 1024)).toFixed(1);
 
-  // Revenue chart data (mocked historically, based on current MRR for now)
-  const chartData = [
-    { name: "Jan", revenue: parseFloat((monthlyMRR * 0.7).toFixed(2)) },
-    { name: "Feb", revenue: parseFloat((monthlyMRR * 0.75).toFixed(2)) },
-    { name: "Mar", revenue: parseFloat((monthlyMRR * 0.8).toFixed(2)) },
-    { name: "Apr", revenue: parseFloat((monthlyMRR * 0.9).toFixed(2)) },
-    { name: "May", revenue: parseFloat((monthlyMRR * 0.95).toFixed(2)) },
-    { name: "Jun", revenue: parseFloat(monthlyMRR.toFixed(2)) },
-    { name: "Jul", revenue: parseFloat(monthlyMRR.toFixed(2)) },
-  ];
+  let systemLoadDiffPct = 0;
+  if (previousSystemLoadSample !== null && previousSystemLoadSample > 0) {
+    systemLoadDiffPct = Math.round(((systemLoad - previousSystemLoadSample) / previousSystemLoadSample) * 100);
+  }
+  previousSystemLoadSample = systemLoad;
+
+  // Real month-over-month comparisons
+  const currentMonthStart = new Date(currentYear, currentMonth, 1);
+  const prevMonthStart = new Date(currentYear, currentMonth - 1, 1);
+
+  const [currentMonthTenants, prevMonthTenants] = await Promise.all([
+    Tenant.countDocuments({ createdAt: { $gte: currentMonthStart } }),
+    Tenant.countDocuments({ createdAt: { $gte: prevMonthStart, $lt: currentMonthStart } }),
+  ]);
+
+  const calcTrend = (curr: number, prev: number) => {
+    if (prev === 0) {
+      return {
+        label: curr > 0 ? `+${curr} this mo` : "0%",
+        up: curr >= 0,
+      };
+    }
+    const pct = Math.round(((curr - prev) / prev) * 100);
+    return {
+      label: `${Math.abs(pct)}%`,
+      up: pct >= 0,
+    };
+  };
+
+  const currentMonthActiveSubs = activeSubscriptions.filter(
+    (sub: any) => new Date(sub.createdAt) >= currentMonthStart,
+  ).length;
+  const prevMonthActiveSubs = allSubscriptions.filter((sub: any) => {
+    const d = new Date(sub.createdAt);
+    return d >= prevMonthStart && d < currentMonthStart && sub.status !== "cancelled";
+  }).length;
+
+  let prevMonthSales = 0;
+  transactions.forEach((tx: any) => {
+    const d = new Date(tx.date);
+    if (d >= prevMonthStart && d < currentMonthStart) {
+      prevMonthSales += tx.amount || 0;
+    }
+  });
+
+  // Real 7-month revenue chart data from actual subscription transactions
+  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const chartData = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(currentYear, currentMonth - i, 1);
+    const m = d.getMonth();
+    const y = d.getFullYear();
+    const monthTotal = transactions.reduce((sum: number, tx: any) => {
+      const td = new Date(tx.date);
+      if (td.getMonth() === m && td.getFullYear() === y) {
+        return sum + (tx.amount || 0);
+      }
+      return sum;
+    }, 0);
+    chartData.push({
+      name: monthNames[m],
+      revenue: parseFloat(monthTotal.toFixed(2)),
+    });
+  }
 
   ApiResponse.sendSuccess(res, 200, "Super admin stats retrieved", {
     totalTenants,
@@ -699,6 +695,16 @@ const getSuperAdminStats = asyncHandler(async (req: Request, res: Response) => {
     monthlySales: parseFloat(monthlySales.toFixed(2)),
     yearlySales: parseFloat(yearlySales.toFixed(2)),
     totalSales: parseFloat(totalSales.toFixed(2)),
+    trends: {
+      tenants: calcTrend(currentMonthTenants, prevMonthTenants),
+      packages: calcTrend(currentMonthActiveSubs, prevMonthActiveSubs),
+      mrr: calcTrend(monthlySales, prevMonthSales),
+      systemLoad: {
+        label: `${Math.abs(systemLoadDiffPct)}%`,
+        up: systemLoadDiffPct >= 0,
+        subtitle: `${usedMemGB}/${totalMemGB} GB`,
+      },
+    },
     transactions,
     chartData,
   });

@@ -528,25 +528,7 @@ const refreshToken = async (rawRefreshToken: string) => {
 };
 
 const buildMerchantReferralLink = (affiliateCode: string): string => {
-  const configuredRegisterUrl = process.env.MERCHANT_REGISTER_URL?.trim();
-  if (configuredRegisterUrl) {
-    const clean = configuredRegisterUrl.replace(/\/+$/, '');
-    return `${clean}?ref=${encodeURIComponent(affiliateCode)}`;
-  }
-
-  const configuredBaseUrl = process.env.MERCHANT_DASHBOARD_URL?.trim();
-  if (configuredBaseUrl) {
-    const cleanBase = configuredBaseUrl.replace(/\/+$/, '');
-    const registerUrl = cleanBase.endsWith('/register') ? cleanBase : `${cleanBase}/register`;
-    return `${registerUrl}?ref=${encodeURIComponent(affiliateCode)}`;
-  }
-
-  const defaultRegisterUrl =
-    process.env.NODE_ENV === 'production'
-      ? 'https://merchant.masheco.com/register'
-      : 'http://localhost:3000/register';
-
-  return `${defaultRegisterUrl}?ref=${encodeURIComponent(affiliateCode)}`;
+  return `https://merchant.masheco.com/register?ref=${encodeURIComponent(affiliateCode)}`;
 };
 
 /**

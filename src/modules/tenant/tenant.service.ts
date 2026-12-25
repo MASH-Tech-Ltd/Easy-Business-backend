@@ -169,13 +169,22 @@ const getAllTenants = async (
       { $group: { _id: '$tenantId', count: { $sum: 1 } } }
     ]),
     ownerIds.length > 0
-      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens').lean()
+      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens lastLoginAt lastLoginIp lastLoginDevice').lean()
       : Promise.resolve([])
   ]);
 
   const fcmCountMap = new Map<string, number>();
+  const ownerLoginMap = new Map<string, { lastLoginAt?: Date; lastLoginIp?: string; lastLoginDevice?: string }>();
   ownerFcmDocs.forEach((u: any) => {
-    fcmCountMap.set(u._id.toString(), Array.isArray(u.fcmTokens) ? u.fcmTokens.length : 0);
+    const uid = u._id.toString();
+    fcmCountMap.set(uid, Array.isArray(u.fcmTokens) ? u.fcmTokens.length : 0);
+    if (u.lastLoginAt || u.lastLoginDevice || u.lastLoginIp) {
+      ownerLoginMap.set(uid, {
+        lastLoginAt: u.lastLoginAt,
+        lastLoginIp: u.lastLoginIp,
+        lastLoginDevice: u.lastLoginDevice,
+      });
+    }
   });
 
   const productMap = new Map<string, number>();
@@ -206,6 +215,7 @@ const getAllTenants = async (
     const ownerIdStr = (tenant as any).ownerId?._id
       ? (tenant as any).ownerId._id.toString()
       : (tenant as any).ownerId?.toString();
+    const loginInfo = ownerIdStr ? ownerLoginMap.get(ownerIdStr) : undefined;
 
     return {
       ...tenant,
@@ -215,6 +225,9 @@ const getAllTenants = async (
       totalCategories: categoryMap.get(tIdStr) || 0,
       fcmTokenCount: ownerIdStr ? (fcmCountMap.get(ownerIdStr) || 0) : 0,
       maxFcmTokens: 2,
+      lastLoginAt: loginInfo?.lastLoginAt || (tenant as any).ownerId?.lastLoginAt || null,
+      lastLoginIp: loginInfo?.lastLoginIp || (tenant as any).ownerId?.lastLoginIp || null,
+      lastLoginDevice: loginInfo?.lastLoginDevice || (tenant as any).ownerId?.lastLoginDevice || null,
       package: sub && sub.packageId ? sub.packageId : null,
       subscription: sub ? {
         _id: sub._id,
@@ -647,6 +660,7 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     activeProducts,
     subscription,
     revenueData,
+    confirmedRevenueData,
     thisMonthRevenue,
     thisYearRevenue,
     pipelineData
@@ -660,15 +674,19 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     Product.countDocuments({ ...dateSpecificFilter, status: 'ACTIVE' }),
     SubscriptionService.getTenantSubscription(tenantId),
     Order.aggregate([
-      { $match: { ...dateSpecificFilterAgg, status: 'delivered' } },
-      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" }, deliveredOrders: { $sum: 1 } } }
+      { $match: { ...dateSpecificFilterAgg, status: { $nin: ['cancelled', 'returned'] } } },
+      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" }, validOrders: { $sum: 1 } } }
     ]),
     Order.aggregate([
-      { $match: { tenantId: tenantObjectId, status: 'delivered', createdAt: { $gte: startOfMonth } } },
+      { $match: { ...dateSpecificFilterAgg, status: { $nin: ['pending', 'cancelled', 'returned'] } } },
+      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" }, confirmedOrders: { $sum: 1 } } }
+    ]),
+    Order.aggregate([
+      { $match: { tenantId: tenantObjectId, status: { $nin: ['cancelled', 'returned'] }, createdAt: { $gte: startOfMonth } } },
       { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } }
     ]),
     Order.aggregate([
-      { $match: { tenantId: tenantObjectId, status: 'delivered', createdAt: { $gte: startOfYear } } },
+      { $match: { tenantId: tenantObjectId, status: { $nin: ['cancelled', 'returned'] }, createdAt: { $gte: startOfYear } } },
       { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } }
     ]),
     Order.aggregate([
@@ -684,7 +702,8 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     confirmed: 0,
     shipped: 0,
     delivered: 0,
-    cancelled: 0
+    cancelled: 0,
+    returned: 0
   };
   pipelineData.forEach(p => {
     if (pipeline[p._id] !== undefined) {
@@ -704,7 +723,9 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     subscription,
     advancedAnalytics: {
       filteredRevenue: revenueData[0]?.totalRevenue || 0,
-      filteredDeliveredOrders: revenueData[0]?.deliveredOrders || 0,
+      filteredDeliveredOrders: revenueData[0]?.validOrders || 0,
+      confirmedRevenue: confirmedRevenueData[0]?.totalRevenue || 0,
+      confirmedOrders: confirmedRevenueData[0]?.confirmedOrders || 0,
       thisMonthRevenue: thisMonthRevenue[0]?.totalRevenue || 0,
       thisYearRevenue: thisYearRevenue[0]?.totalRevenue || 0,
       pipeline
@@ -793,6 +814,64 @@ const deleteTenant = async (id: string) => {
   }
 };
 
+const purgeStoreFaviconCache = async (store?: {
+  slug?: string;
+  domain?: string;
+  customDomain?: string;
+}): Promise<void> => {
+  if (!store || !config.cloudflare.zoneId || !config.cloudflare.apiToken) return;
+
+  try {
+    const baseDomain = (process.env.BASE_DOMAIN || 'masheco.com')
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '');
+    const hosts = new Set<string>();
+
+    const addHost = (raw?: string) => {
+      if (!raw || typeof raw !== 'string') return;
+      const clean = (
+        raw
+          .trim()
+          .replace(/^https?:\/\//i, '')
+          .split('/')[0] || ''
+      ).toLowerCase();
+      if (!clean || clean.includes('localhost') || clean.startsWith('127.0.0.1')) return;
+      hosts.add(clean);
+    };
+
+    if (store.customDomain) {
+      addHost(store.customDomain);
+      const cleanCustom = (
+        store.customDomain.trim().replace(/^https?:\/\//i, '').split('/')[0] || ''
+      ).toLowerCase();
+      if (cleanCustom && !cleanCustom.startsWith('www.') && !cleanCustom.includes('localhost')) {
+        addHost(`www.${cleanCustom}`);
+      }
+    }
+    if (store.domain) addHost(store.domain);
+    if (store.slug && baseDomain && !baseDomain.includes('localhost')) {
+      addHost(`${store.slug}.${baseDomain}`);
+    }
+
+    const files = Array.from(hosts).map((h) => `https://${h}/favicon.ico`);
+    if (files.length === 0) return;
+
+    await axios.post(
+      `https://api.cloudflare.com/client/v4/zones/${config.cloudflare.zoneId}/purge_cache`,
+      { files },
+      {
+        headers: {
+          Authorization: `Bearer ${config.cloudflare.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: 8000,
+      }
+    );
+  } catch (err: any) {
+    console.warn('[Cloudflare] Favicon purge skipped/failed:', err?.response?.data || err?.message);
+  }
+};
+
 export const TenantService = {
   createTenant,
   getAllTenants,
@@ -804,5 +883,6 @@ export const TenantService = {
   getStoreInfoByDomain,
   updateTenant,
   getTenantMetrics,
-  deleteTenant
+  deleteTenant,
+  purgeStoreFaviconCache
 };

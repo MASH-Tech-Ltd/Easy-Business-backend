@@ -67,6 +67,7 @@ const updateMyStore = asyncHandler(async (req: Request, res: Response) => {
         );
         void CacheInvalidation.invalidateStoreSettings(String(tenantId), slugOrHosts);
         void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+        void TenantService.purgeStoreFaviconCache(result as any);
 
         if (oldLogoUrl) {
           MediaService.deleteImages([oldLogoUrl], { tenantId, reason: 'store_logo_update' }).catch((err: any) =>

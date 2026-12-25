@@ -28,5 +28,8 @@ export interface IUser extends Document {
   twoFactorTempSecret?: string;
   twoFactorRecoveryCodes?: string[];
   fcmTokens?: string[];
+  lastLoginAt?: Date;
+  lastLoginIp?: string;
+  lastLoginDevice?: string;
   code?: string;
 }
