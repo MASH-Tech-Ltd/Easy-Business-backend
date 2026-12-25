@@ -44,6 +44,8 @@ export const aiAutofillOutputSchema = z
     suggestedCategoryId: z.string().trim().max(64).nullable().optional(),
     brand: z.string().trim().max(100).nullable().optional(),
     condition: z.enum(['New', 'Refurbished', 'Used']).nullable().optional(),
+    weight: z.string().trim().max(40).nullable().optional(),
+    unit: z.string().trim().max(40).nullable().optional(),
   })
   .strict();
 

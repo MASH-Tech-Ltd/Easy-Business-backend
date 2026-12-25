@@ -210,4 +210,34 @@ export const GeminiService = {
     const res = await this.generateStructuredJsonWithUsage(req);
     return res.data;
   },
+
+  async fetchGroundedProductContext(rawInput: string): Promise<string> {
+    if (customClientOverride || !config.ai.geminiApiKey) return '';
+    const snippet = rawInput.trim().slice(0, 350);
+    if (!snippet) return '';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+
+    try {
+      const client = getClient();
+      const response = await client.models.generateContent({
+        model: config.ai.geminiModel,
+        contents: `Find the real, verified technical specifications, datasheet facts, physical weight (in kg or grams), packaging unit (pc/box/set/pair/etc.), brand, and key features for this product from the web:\n\n${snippet}`,
+        config: {
+          systemInstruction:
+            'You are a factual technical researcher. Search the web for exact manufacturer/datasheet specifications of the mentioned product. List all verified specs, dimensions, weight, unit, and features concisely as bullet points. Never invent prices or stock.',
+          tools: [{ googleSearch: {} }],
+          temperature: 0.1,
+          maxOutputTokens: 1200,
+          abortSignal: controller.signal,
+        },
+      });
+      return response?.text?.trim() || '';
+    } catch {
+      return '';
+    } finally {
+      clearTimeout(timer);
+    }
+  },
 };

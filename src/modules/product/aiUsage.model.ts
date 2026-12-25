@@ -4,6 +4,7 @@ export interface IAiUsage extends Document {
   tenantId: Types.ObjectId;
   dateKey: string; // YYYY-MM-DD (UTC)
   count: number;
+  lifetimeCount?: number;
   promptTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -15,6 +16,7 @@ const aiUsageSchema = new Schema<IAiUsage>(
     tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', required: true },
     dateKey: { type: String, required: true },
     count: { type: Number, required: true, default: 0, min: 0 },
+    lifetimeCount: { type: Number, default: 0, min: 0 },
     promptTokens: { type: Number, default: 0, min: 0 },
     outputTokens: { type: Number, default: 0, min: 0 },
     totalTokens: { type: Number, default: 0, min: 0 },
