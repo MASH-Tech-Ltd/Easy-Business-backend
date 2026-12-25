@@ -21,11 +21,23 @@ const sanitizeLeadItems = (rawItems: unknown) => {
     }));
 };
 
+const normalizeValidBDPhone = (raw?: string): string | null => {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\s\-\(\)]/g, '');
+  const match = cleaned.match(/^(?:\+?88)?(01[3-9]\d{8})$/);
+  return match?.[1] ?? null;
+};
+
 const trackLead = async (tenantId: string, payload: Partial<ICheckoutLead> & { leadId?: string }) => {
   const { leadId, ...restPayload } = payload as any;
+  const validPhone = normalizeValidBDPhone(restPayload.phone);
+  if (!validPhone) {
+    return null; // Only track abandoned leads with a full valid 11-digit BD phone number
+  }
   const sanitizedItems = sanitizeLeadItems(restPayload.items);
   const cleanPayload: Partial<ICheckoutLead> = {
     ...restPayload,
+    phone: validPhone,
     ...(sanitizedItems
       ? {
           items: sanitizedItems,

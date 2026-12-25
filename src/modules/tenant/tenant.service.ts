@@ -169,20 +169,21 @@ const getAllTenants = async (
       { $group: { _id: '$tenantId', count: { $sum: 1 } } }
     ]),
     ownerIds.length > 0
-      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens lastLoginAt lastLoginIp lastLoginDevice').lean()
+      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens lastLoginAt lastLoginIp lastLoginDevice loginDevices').lean()
       : Promise.resolve([])
   ]);
 
   const fcmCountMap = new Map<string, number>();
-  const ownerLoginMap = new Map<string, { lastLoginAt?: Date; lastLoginIp?: string; lastLoginDevice?: string }>();
+  const ownerLoginMap = new Map<string, { lastLoginAt?: Date; lastLoginIp?: string; lastLoginDevice?: string; loginDevices?: any[] }>();
   ownerFcmDocs.forEach((u: any) => {
     const uid = u._id.toString();
     fcmCountMap.set(uid, Array.isArray(u.fcmTokens) ? u.fcmTokens.length : 0);
-    if (u.lastLoginAt || u.lastLoginDevice || u.lastLoginIp) {
+    if (u.lastLoginAt || u.lastLoginDevice || u.lastLoginIp || (Array.isArray(u.loginDevices) && u.loginDevices.length > 0)) {
       ownerLoginMap.set(uid, {
         lastLoginAt: u.lastLoginAt,
         lastLoginIp: u.lastLoginIp,
         lastLoginDevice: u.lastLoginDevice,
+        loginDevices: Array.isArray(u.loginDevices) ? u.loginDevices : [],
       });
     }
   });
@@ -228,6 +229,7 @@ const getAllTenants = async (
       lastLoginAt: loginInfo?.lastLoginAt || (tenant as any).ownerId?.lastLoginAt || null,
       lastLoginIp: loginInfo?.lastLoginIp || (tenant as any).ownerId?.lastLoginIp || null,
       lastLoginDevice: loginInfo?.lastLoginDevice || (tenant as any).ownerId?.lastLoginDevice || null,
+      loginDevices: loginInfo?.loginDevices || [],
       package: sub && sub.packageId ? sub.packageId : null,
       subscription: sub ? {
         _id: sub._id,
@@ -691,7 +693,7 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     ]),
     Order.aggregate([
       { $match: dateSpecificFilterAgg },
-      { $group: { _id: "$status", count: { $sum: 1 } } }
+      { $group: { _id: "$status", count: { $sum: 1 }, amount: { $sum: "$totalPrice" } } }
     ])
   ]);
 
@@ -705,9 +707,18 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
     cancelled: 0,
     returned: 0
   };
+  const pipelineAmounts: Record<string, number> = {
+    pending: 0,
+    confirmed: 0,
+    shipped: 0,
+    delivered: 0,
+    cancelled: 0,
+    returned: 0
+  };
   pipelineData.forEach(p => {
     if (pipeline[p._id] !== undefined) {
       pipeline[p._id] = p.count;
+      pipelineAmounts[p._id] = p.amount || 0;
     }
   });
 
@@ -726,9 +737,13 @@ const getTenantMetrics = async (tenantId: string, query?: any) => {
       filteredDeliveredOrders: revenueData[0]?.validOrders || 0,
       confirmedRevenue: confirmedRevenueData[0]?.totalRevenue || 0,
       confirmedOrders: confirmedRevenueData[0]?.confirmedOrders || 0,
+      pendingAmount: pipelineAmounts.pending || 0,
+      cancelledAmount: pipelineAmounts.cancelled || 0,
+      returnedAmount: pipelineAmounts.returned || 0,
       thisMonthRevenue: thisMonthRevenue[0]?.totalRevenue || 0,
       thisYearRevenue: thisYearRevenue[0]?.totalRevenue || 0,
-      pipeline
+      pipeline,
+      pipelineAmounts
     }
   };
 };
@@ -872,6 +887,53 @@ const purgeStoreFaviconCache = async (store?: {
   }
 };
 
+const toggleDeviceBan = async (
+  tenantId: string,
+  deviceKey: string,
+  ban: boolean,
+  reason?: string
+) => {
+  const tenant = await Tenant.findById(tenantId).select('ownerId').lean();
+  if (!tenant) {
+    throw new CustomError(404, 'Tenant not found');
+  }
+
+  const ownerUser = tenant.ownerId
+    ? await User.findById(tenant.ownerId)
+    : await User.findOne({ tenantId, role: 'tenant_admin' });
+
+  if (!ownerUser) {
+    throw new CustomError(404, 'Store owner user not found');
+  }
+
+  const devices = Array.isArray(ownerUser.loginDevices) ? ownerUser.loginDevices : [];
+  const target = devices.find((d: any) => d.deviceKey === deviceKey);
+  if (!target) {
+    throw new CustomError(404, 'Device record not found for this user');
+  }
+
+  target.isBanned = Boolean(ban);
+  if (ban) {
+    target.bannedAt = new Date();
+    target.bannedReason = reason || 'Banned by platform administrator';
+  } else {
+    delete target.bannedAt;
+    delete target.bannedReason;
+  }
+
+  if (ban) {
+    ownerUser.refreshTokens = [];
+  }
+
+  await ownerUser.save();
+
+  if (ban) {
+    await notifyTenantUpdate(tenantId, [ownerUser._id.toString()]);
+  }
+
+  return ownerUser.loginDevices;
+};
+
 export const TenantService = {
   createTenant,
   getAllTenants,
@@ -884,5 +946,6 @@ export const TenantService = {
   updateTenant,
   getTenantMetrics,
   deleteTenant,
-  purgeStoreFaviconCache
+  purgeStoreFaviconCache,
+  toggleDeviceBan
 };

@@ -155,6 +155,21 @@ const deleteTenant = asyncHandler(async (req: Request, res: Response) => {
   ApiResponse.sendSuccess(res, 200, 'Tenant deleted successfully', result);
 });
 
+const toggleDeviceBan = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { deviceKey, ban, reason } = req.body;
+  if (!deviceKey || typeof ban !== 'boolean') {
+    return ApiResponse.sendError(res, 400, 'deviceKey and boolean ban flag are required');
+  }
+  const result = await TenantService.toggleDeviceBan(id as string, String(deviceKey), ban, reason);
+  ApiResponse.sendSuccess(
+    res,
+    200,
+    ban ? 'Device banned successfully' : 'Device unbanned successfully',
+    result
+  );
+});
+
 const removeCustomDomain = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = (req as any).user.tenantId;
   const result = await TenantService.removeCustomDomain(tenantId);
@@ -172,5 +187,6 @@ export const TenantController = {
   getStoreInfoByDomain,
   updateTenant,
   getTenantMetrics,
-  deleteTenant
+  deleteTenant,
+  toggleDeviceBan
 };

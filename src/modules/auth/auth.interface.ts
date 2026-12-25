@@ -1,5 +1,18 @@
 import { Document, Types } from 'mongoose';
 
+export interface ILoginDevice {
+  deviceKey: string;
+  userAgent: string;
+  browser?: string;
+  os?: string;
+  deviceType?: string;
+  ipAddress?: string;
+  lastLoginAt: Date;
+  isBanned?: boolean;
+  bannedAt?: Date;
+  bannedReason?: string;
+}
+
 export interface IUser extends Document {
   email: string;
   password?: string; // Optional for OAuth
@@ -31,5 +44,6 @@ export interface IUser extends Document {
   lastLoginAt?: Date;
   lastLoginIp?: string;
   lastLoginDevice?: string;
+  loginDevices?: ILoginDevice[];
   code?: string;
 }

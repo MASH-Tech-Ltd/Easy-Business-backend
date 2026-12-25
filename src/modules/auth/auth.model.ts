@@ -34,7 +34,19 @@ const userSchema = new Schema<IUser>(
     fcmTokens: { type: [String], default: [], select: false },
     lastLoginAt: { type: Date },
     lastLoginIp: { type: String },
-    lastLoginDevice: { type: String }
+    lastLoginDevice: { type: String },
+    loginDevices: [{
+      deviceKey: { type: String, required: true },
+      userAgent: { type: String, default: 'Unknown' },
+      browser: { type: String },
+      os: { type: String },
+      deviceType: { type: String },
+      ipAddress: { type: String },
+      lastLoginAt: { type: Date, default: Date.now },
+      isBanned: { type: Boolean, default: false },
+      bannedAt: { type: Date },
+      bannedReason: { type: String }
+    }]
   },
   {
     timestamps: true,

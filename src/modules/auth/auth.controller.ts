@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { AuthService } from './auth.service';
 import { User } from './auth.model';
 import ApiResponse from '../../utils/apiResponse';
@@ -6,6 +7,38 @@ import { asyncHandler } from '../../utils/asyncHandler';
 import { VisitorLog } from '../system/security.model';
 import { getClientIp } from '../../utils/ipHelper';
 import config from '../../config';
+
+const parseDeviceInfo = (uaRaw: string) => {
+  const ua = uaRaw || 'Unknown';
+  const lower = ua.toLowerCase();
+  let os = 'Unknown OS';
+  if (lower.includes('windows')) os = 'Windows';
+  else if (lower.includes('iphone') || lower.includes('ipad') || lower.includes('ios')) os = 'iOS';
+  else if (lower.includes('android')) os = 'Android';
+  else if (lower.includes('mac os') || lower.includes('macintosh')) os = 'macOS';
+  else if (lower.includes('linux')) os = 'Linux';
+
+  let browser = 'Browser';
+  if (lower.includes('edg/')) browser = 'Edge';
+  else if (lower.includes('opr/') || lower.includes('opera')) browser = 'Opera';
+  else if (lower.includes('chrome') && !lower.includes('edg/')) browser = 'Chrome';
+  else if (lower.includes('firefox')) browser = 'Firefox';
+  else if (lower.includes('safari') && !lower.includes('chrome')) browser = 'Safari';
+
+  const deviceType = /ipad|tablet/.test(lower)
+    ? 'Tablet'
+    : /mobile|android|iphone|ipod/.test(lower)
+    ? 'Mobile'
+    : 'Desktop';
+
+  const deviceKey = crypto
+    .createHash('sha256')
+    .update(`${browser}|${os}|${deviceType}|${ua.slice(0, 120)}`)
+    .digest('hex')
+    .slice(0, 16);
+
+  return { deviceKey, browser, os, deviceType, userAgent: ua };
+};
 
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -139,15 +172,48 @@ const login = asyncHandler(async (req: Request, res: Response) => {
   const rCookieName = isSuperAdmin ? '_super_r_tkn' : '_merchant_r_tkn';
   const xCookieName = isSuperAdmin ? '_super_x_tkn' : '_merchant_x_tkn';
 
+  // Check if this device is banned before issuing cookies
+  const clientIp = getClientIp(req);
+  const clientUA = (req.headers['user-agent'] as string) || 'Unknown';
+  const devInfo = parseDeviceInfo(clientUA);
+
+  const userDoc = await User.findById(others.user._id).select('loginDevices').lean();
+  const matchedDevice = (userDoc?.loginDevices || []).find(
+    (d: any) => d.deviceKey === devInfo.deviceKey
+  );
+  if (matchedDevice?.isBanned) {
+    clearAllAuthCookies(res, isSuperAdmin ? 'super_admin' : 'tenant_admin');
+    return ApiResponse.sendError(
+      res,
+      403,
+      matchedDevice.bannedReason
+        ? `This device has been banned: ${matchedDevice.bannedReason}`
+        : 'This device has been banned by platform administration.'
+    );
+  }
+
   clearLegacyDomainCookies(res);
   res.cookie(rCookieName, refreshToken, COOKIE_OPTIONS);
   res.cookie(xCookieName, others.accessToken, COOKIE_OPTIONS);
 
-  // Automatically record Visitor Log entry & update user's last login/device info
-  const clientIp = getClientIp(req);
-  const clientUA = (req.headers['user-agent'] as string) || 'Unknown';
+  // Automatically record Visitor Log entry & update user's last login/device history
   try {
     const roleName = isSuperAdmin ? 'Super Admin' : (others.user.role === 'tenant_admin' ? 'Merchant' : 'Customer');
+    const nowDate = new Date();
+    const existingDevices = Array.isArray(userDoc?.loginDevices) ? [...userDoc.loginDevices] : [];
+    const filteredDevices = existingDevices.filter((d: any) => d.deviceKey !== devInfo.deviceKey);
+    filteredDevices.push({
+      deviceKey: devInfo.deviceKey,
+      userAgent: devInfo.userAgent,
+      browser: devInfo.browser,
+      os: devInfo.os,
+      deviceType: devInfo.deviceType,
+      ipAddress: clientIp,
+      lastLoginAt: nowDate,
+      isBanned: false,
+    });
+    const cappedDevices = filteredDevices.slice(-15);
+
     await Promise.all([
       VisitorLog.create({
         role: roleName,
@@ -158,7 +224,12 @@ const login = asyncHandler(async (req: Request, res: Response) => {
       }),
       User.updateOne(
         { _id: others.user._id },
-        { lastLoginAt: new Date(), lastLoginIp: clientIp, lastLoginDevice: clientUA }
+        {
+          lastLoginAt: nowDate,
+          lastLoginIp: clientIp,
+          lastLoginDevice: clientUA,
+          loginDevices: cappedDevices,
+        }
       ),
     ]);
   } catch (err) {
@@ -188,6 +259,16 @@ const refreshToken = asyncHandler(async (req: Request, res: Response) => {
   const isSuperAdmin = result.user.role === 'super_admin';
   const rCookieName = isSuperAdmin ? '_super_r_tkn' : '_merchant_r_tkn';
   const xCookieName = isSuperAdmin ? '_super_x_tkn' : '_merchant_x_tkn';
+
+  const devInfo = parseDeviceInfo((req.headers['user-agent'] as string) || 'Unknown');
+  const userDoc = await User.findById(result.user._id).select('loginDevices').lean();
+  const matchedDevice = (userDoc?.loginDevices || []).find(
+    (d: any) => d.deviceKey === devInfo.deviceKey
+  );
+  if (matchedDevice?.isBanned) {
+    clearAllAuthCookies(res, isSuperAdmin ? 'super_admin' : 'tenant_admin');
+    return ApiResponse.sendError(res, 403, 'This device has been banned by platform administration.');
+  }
 
   // Set BOTH regenerated refresh token AND new access token in HttpOnly cookies
   clearLegacyDomainCookies(res);

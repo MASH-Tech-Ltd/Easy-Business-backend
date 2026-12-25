@@ -25,4 +25,6 @@ router.get('/:id/metrics', authMiddleware('super_admin'), TenantController.getTe
 router.patch('/update-tenant/:id', authMiddleware('super_admin'), TenantController.updateTenant);
 router.delete('/delete-tenant/:id', authMiddleware('super_admin'), TenantController.deleteTenant);
 
+router.patch('/:id/device-ban', authMiddleware('super_admin'), TenantController.toggleDeviceBan);
+
 export const TenantRoutes = router;
