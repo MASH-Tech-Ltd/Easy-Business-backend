@@ -7,7 +7,13 @@ import { validateRequest } from '../../middleware/validateRequest';
 
 const router = Router();
 
-// Merchant updating their own profile
+// Authenticated user fetching/updating their own profile
+router.get(
+  "/me",
+  authMiddleware("tenant_admin", "super_admin", "user", "customer"),
+  UserController.getMe
+);
+
 router.put(
   "/me",
   authMiddleware("tenant_admin", "super_admin"),

@@ -13,6 +13,15 @@ const isValidBDPhone = (phone?: string): boolean => {
   return /^(?:\+?88|88)?01[3-9]\d{8}$/.test(cleanPhone);
 };
 
+const getMe = asyncHandler(async (req: Request, res: Response) => {
+  const userId = (req as any).user._id;
+  const result = await UserService.getUserById(userId);
+  if (!result) {
+    throw new CustomError(404, "User not found");
+  }
+  ApiResponse.sendSuccess(res, 200, "Profile retrieved successfully", result);
+});
+
 const updateProfile = asyncHandler(async (req: Request, res: Response) => {
   const userId = (req as any).user._id;
   const tenantId = (req as any).user.tenantId ? String((req as any).user.tenantId) : null;
@@ -37,55 +46,48 @@ const updateProfile = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
+  const updatePayload: Record<string, any> = { ...req.body };
   const pendingFilePath = req.file?.path;
+
   if (pendingFilePath) {
     const oldUser = await UserService.getUserById(userId);
     if (oldUser && oldUser.avatar && (oldUser.avatar.public_id || oldUser.avatar.secure_url)) {
       oldAvatar = oldUser.avatar;
     }
+
+    const uploadResult = await MediaService.uploadImage(req, pendingFilePath, {
+      tenantId,
+      kind: 'avatar',
+      userId,
+    });
+
+    updatePayload.avatar = {
+      public_id: uploadResult.public_id,
+      secure_url: uploadResult.secure_url,
+      provider: uploadResult.provider,
+    };
   }
 
-  const result = await UserService.updateProfile(userId, req.body);
+  const result = await UserService.updateProfile(userId, updatePayload);
 
-  if (pendingFilePath) {
-    setImmediate(async () => {
-      try {
-        const uploadResult = await MediaService.uploadImage(null, pendingFilePath, {
-          tenantId,
-          kind: 'avatar',
-          userId,
-        });
-        const uploadedAvatar = {
-          public_id: uploadResult.public_id,
-          secure_url: uploadResult.secure_url,
-          provider: uploadResult.provider,
-        };
-        await User.updateOne({ _id: userId }, { $set: { avatar: uploadedAvatar } });
+  if (pendingFilePath && result?.avatar) {
+    if (oldAvatar && oldAvatar.public_id !== result.avatar.public_id) {
+      MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch((err) =>
+        console.error("Failed to delete old avatar:", err)
+      );
+    }
 
-        if (oldAvatar) {
-          MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch(err =>
-            console.error("Failed to delete old avatar:", err)
-          );
-        }
-
-        try {
-          const io = getIO();
-          io.to(`user_${String(userId)}`).emit('user_avatar_updated', {
-            userId: String(userId),
-            avatar: uploadedAvatar,
-          });
-        } catch {}
-      } catch (err: any) {
-        console.error('Background user avatar upload failed:', err);
-        try {
-          const io = getIO();
-          io.to(`user_${String(userId)}`).emit('user_avatar_upload_failed', {
-            userId: String(userId),
-            message: err?.message || 'Failed to upload profile avatar',
-          });
-        } catch {}
+    try {
+      const io = getIO();
+      io.to(`user_${String(userId)}`).emit('user_avatar_updated', {
+        userId: String(userId),
+        avatar: result.avatar,
+      });
+      const superAdmins = await User.find({ role: 'super_admin' }).select('_id').lean();
+      for (const admin of superAdmins) {
+        io.to(`user_${String(admin._id)}`).emit('refresh_tenants');
       }
-    });
+    } catch {}
   }
 
   ApiResponse.sendSuccess(res, 200, "Profile updated successfully", result);
@@ -112,6 +114,7 @@ const deleteUser = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const UserController = {
+  getMe,
   updateProfile,
   getAllUsers,
   getUserById,

@@ -40,65 +40,52 @@ const updateMyStore = asyncHandler(async (req: Request, res: Response) => {
     }
   }
   
-  if (req.body.checkoutNote !== undefined) {
-    req.body['settings.checkoutNote'] = req.body.checkoutNote;
-    delete req.body.checkoutNote;
+  const updatePayload: Record<string, any> = { ...req.body };
+
+  if (updatePayload.checkoutNote !== undefined) {
+    updatePayload['settings.checkoutNote'] = updatePayload.checkoutNote;
+    delete updatePayload.checkoutNote;
   }
   
-  if (req.body.manualPaymentMethods !== undefined) {
-    req.body['settings.manualPaymentMethods'] = req.body.manualPaymentMethods;
-    delete req.body.manualPaymentMethods;
+  if (updatePayload.manualPaymentMethods !== undefined) {
+    updatePayload['settings.manualPaymentMethods'] = updatePayload.manualPaymentMethods;
+    delete updatePayload.manualPaymentMethods;
   }
-  
-  const result = await TenantService.updateMyStore(tenantId, req.body);
 
   if (pendingFilePath) {
+    const uploadResult = await MediaService.uploadImage(req, pendingFilePath, { tenantId, kind: 'logo' });
+    updatePayload.logo = uploadResult.secure_url;
+  }
+  
+  const result = await TenantService.updateMyStore(tenantId, updatePayload);
+
+  if (pendingFilePath && (result as any)?.logo) {
     const slugOrHosts = [
       (result as any)?.slug,
       (result as any)?.domain,
       (result as any)?.customDomain,
     ].filter(Boolean) as string[];
-    setImmediate(async () => {
-      try {
-        const uploadResult = await MediaService.uploadImage(null, pendingFilePath, { tenantId, kind: 'logo' });
-        await Tenant.updateOne(
-          { _id: tenantId },
-          { $set: { logo: uploadResult.secure_url } }
-        );
-        void CacheInvalidation.invalidateStoreSettings(String(tenantId), slugOrHosts);
-        void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
-        void TenantService.purgeStoreFaviconCache(result as any);
 
-        if (oldLogoUrl) {
-          MediaService.deleteImages([oldLogoUrl], { tenantId, reason: 'store_logo_update' }).catch((err: any) =>
-            console.error("Failed to delete old store logo:", err)
-          );
-        }
+    void CacheInvalidation.invalidateStoreSettings(String(tenantId), slugOrHosts);
+    void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+    void TenantService.purgeStoreFaviconCache(result as any);
 
-        try {
-          const io = getIO();
-          const targetRoom = tenantId ? `tenant_${tenantId}` : userId ? `user_${userId}` : '';
-          if (targetRoom) {
-            io.to(targetRoom).emit('store_logo_updated', {
-              tenantId: String(tenantId),
-              logo: uploadResult.secure_url,
-            });
-          }
-        } catch {}
-      } catch (err: any) {
-        console.error('Background store logo upload failed:', err);
-        try {
-          const io = getIO();
-          const targetRoom = tenantId ? `tenant_${tenantId}` : userId ? `user_${userId}` : '';
-          if (targetRoom) {
-            io.to(targetRoom).emit('store_logo_upload_failed', {
-              tenantId: String(tenantId),
-              message: err?.message || 'Failed to upload store logo',
-            });
-          }
-        } catch {}
+    if (oldLogoUrl && oldLogoUrl !== (result as any).logo) {
+      MediaService.deleteImages([oldLogoUrl], { tenantId, reason: 'store_logo_update' }).catch((err: any) =>
+        console.error("Failed to delete old store logo:", err)
+      );
+    }
+
+    try {
+      const io = getIO();
+      const targetRoom = tenantId ? `tenant_${tenantId}` : userId ? `user_${userId}` : '';
+      if (targetRoom) {
+        io.to(targetRoom).emit('store_logo_updated', {
+          tenantId: String(tenantId),
+          logo: (result as any).logo,
+        });
       }
-    });
+    } catch {}
   }
 
   ApiResponse.sendSuccess(res, 200, 'Store updated successfully', result);
