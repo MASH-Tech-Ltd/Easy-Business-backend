@@ -116,4 +116,11 @@ export const CacheKeys = {
   affiliatePublicConfig: () => `affiliate:public-config`,
   affiliateDashboardOverview: (affiliateId: string, query: Record<string, unknown>) =>
     `affiliate:${sanitizeSegment(affiliateId)}:dashboard:summary:${hashObject(query)}`,
+
+  // System & Security (Super Admin)
+  systemDatabaseStats: () => `system:database:stats`,
+  systemDatabaseStatsStale: () => `system:database:stats:stale`,
+  systemBlockedIpsVersion: () => `system:security:blocked-ips:ver`,
+  systemBlockedIpsList: (ver: number, query: Record<string, unknown>) =>
+    `system:security:blocked-ips:v${ver}:${hashObject(query)}`,
 } as const;

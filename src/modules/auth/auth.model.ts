@@ -53,6 +53,9 @@ const userSchema = new Schema<IUser>(
   }
 );
 
+userSchema.index({ role: 1 });
+userSchema.index({ tenantId: 1 });
+
 userSchema.pre('save', async function () {
   if (!this.isModified('password')) return;
   if (this.password) {

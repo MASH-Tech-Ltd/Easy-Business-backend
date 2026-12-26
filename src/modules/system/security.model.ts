@@ -25,6 +25,8 @@ const securityLogSchema = new Schema<ISecurityLog>({
   date: { type: Date, default: Date.now, expires: THIRTY_DAYS_IN_SECONDS }
 });
 
+securityLogSchema.index({ date: -1 });
+
 export const SecurityLog = mongoose.model<ISecurityLog>('SecurityLog', securityLogSchema);
 
 export interface IBlockedIp extends Document {
@@ -44,6 +46,10 @@ const blockedIpSchema = new Schema<IBlockedIp>({
   type: { type: String, enum: ['manual', 'auto'], default: 'manual' },
   userAgent: { type: String }
 });
+
+blockedIpSchema.index({ blockedAt: -1 });
+blockedIpSchema.index({ type: 1, blockedAt: -1 });
+blockedIpSchema.index({ expiresAt: 1 });
 
 export const BlockedIp = mongoose.model<IBlockedIp>('BlockedIp', blockedIpSchema);
 
@@ -66,6 +72,8 @@ const visitorLogSchema = new Schema<IVisitorLog>({
   ownerName: { type: String },
   accessedAt: { type: Date, default: Date.now, expires: FIFTEEN_DAYS_IN_SECONDS }
 });
+
+visitorLogSchema.index({ accessedAt: -1 });
 
 export const VisitorLog = mongoose.model<IVisitorLog>('VisitorLog', visitorLogSchema);
 

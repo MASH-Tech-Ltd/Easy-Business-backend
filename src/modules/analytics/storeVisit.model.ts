@@ -25,7 +25,8 @@ const storeVisitSchema = new Schema(
   }
 );
 
-// Create compound index so we can quickly find visits by tenant and session in a date range
+// Create compound indexes for session dedup and fast date-range visit counts
 storeVisitSchema.index({ tenantId: 1, sessionId: 1, createdAt: -1 });
+storeVisitSchema.index({ tenantId: 1, createdAt: -1 });
 
 export const StoreVisit = mongoose.model<IStoreVisit>('StoreVisit', storeVisitSchema);

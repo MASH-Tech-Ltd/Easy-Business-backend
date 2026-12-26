@@ -15,8 +15,8 @@ const updateProfile = async (id: string, payload: Partial<IUser>): Promise<IUser
       (safePayload as any)[field] = payload[field];
     }
   }
-  const result = await User.findByIdAndUpdate(id, safePayload, { returnDocument: 'after' });
-  return result;
+  const result = await User.findByIdAndUpdate(id, safePayload, { returnDocument: 'after' }).lean();
+  return result as IUser | null;
 };
 
 const getAllUsers = async (query: any): Promise<IUser[]> => {
@@ -26,13 +26,14 @@ const getAllUsers = async (query: any): Promise<IUser[]> => {
   }
   const result = await User.find(filter)
     .populate('tenantId')
-    .sort({ createdAt: -1 });
-  return result;
+    .sort({ createdAt: -1 })
+    .lean();
+  return result as unknown as IUser[];
 };
 
 const getUserById = async (id: string): Promise<IUser | null> => {
-  const result = await User.findById(id);
-  return result;
+  const result = await User.findById(id).lean();
+  return result as IUser | null;
 };
 
 // SECURITY FIX (Mass Assignment): Super admin user update — whitelist safe fields.

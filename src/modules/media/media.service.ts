@@ -266,16 +266,15 @@ const uploadImage = async (
     throw dbErr;
   }
 
-  await recordUploadUsage(context.tenantId, uploaded.provider, totalBytes);
-  if (context.tenantId) {
-    await finalizeStorage(
-      String(context.tenantId),
-      reservedBytes,
-      totalBytes,
-    ).catch((e) =>
-      console.error("[media] Failed to finalize storage accounting:", e),
-    );
-  }
+  // Run usage & storage accounting asynchronously so upload latency stays minimal
+  void Promise.all([
+    recordUploadUsage(context.tenantId, uploaded.provider, totalBytes),
+    context.tenantId
+      ? finalizeStorage(String(context.tenantId), reservedBytes, totalBytes).catch((e) =>
+          console.error("[media] Failed to finalize storage accounting:", e),
+        )
+      : Promise.resolve(),
+  ]);
 
   return uploaded;
 };

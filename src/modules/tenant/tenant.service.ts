@@ -1,5 +1,6 @@
 import { ITenant } from "./tenant.interface";
 import { Tenant } from "./tenant.model";
+import { normalizeSubdomain, validateSubdomainFormat } from "./subdomain.utils";
 import { User } from "../auth/auth.model";
 import CustomError from "../../helpers/CustomError";
 import { MediaService } from '../media/media.service';
@@ -354,10 +355,12 @@ const updateMyStore = async (tenantId: string, payload: any) => {
 const updateSlug = async (tenantId: string, newSlug: string) => {
   if (!newSlug) throw new CustomError(400, 'New subdomain name is required');
   
-  // Convert to valid slug
-  const formattedSlug = newSlug.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-
-  if (formattedSlug.length < 3) throw new CustomError(400, 'Subdomain must be at least 3 characters long');
+  // Convert to valid slug and check format / reserved names
+  const formattedSlug = normalizeSubdomain(newSlug);
+  const validation = validateSubdomainFormat(formattedSlug);
+  if (!validation.valid) {
+    throw new CustomError(400, validation.message || 'Invalid subdomain name');
+  }
 
   const tenant = await Tenant.findById(tenantId);
   if (!tenant) throw new CustomError(404, 'Store not found');
@@ -366,7 +369,7 @@ const updateSlug = async (tenantId: string, newSlug: string) => {
     throw new CustomError(400, 'This is already your active subdomain');
   }
 
-  const existing = await Tenant.findOne({ slug: formattedSlug });
+  const existing = await Tenant.findOne({ slug: formattedSlug }).select('_id').lean();
   if (existing) {
     throw new CustomError(400, 'This subdomain name already exists. Please choose another one.');
   }

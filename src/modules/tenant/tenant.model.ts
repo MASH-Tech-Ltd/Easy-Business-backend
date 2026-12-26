@@ -41,5 +41,8 @@ const tenantSchema = new Schema<ITenant>(
 tenantSchema.index({ slug: 1, status: 1 });
 tenantSchema.index({ customDomain: 1, status: 1 });
 tenantSchema.index({ domain: 1, status: 1 });
+tenantSchema.index({ ownerId: 1 });
+tenantSchema.index({ status: 1, updatedAt: -1 });
+tenantSchema.index({ createdAt: -1 });
 
 export const Tenant = model<ITenant>('Tenant', tenantSchema);

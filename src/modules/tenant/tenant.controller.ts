@@ -59,15 +59,16 @@ const updateMyStore = asyncHandler(async (req: Request, res: Response) => {
   
   const result = await TenantService.updateMyStore(tenantId, updatePayload);
 
-  if (pendingFilePath && (result as any)?.logo) {
-    const slugOrHosts = [
-      (result as any)?.slug,
-      (result as any)?.domain,
-      (result as any)?.customDomain,
-    ].filter(Boolean) as string[];
+  const slugOrHosts = [
+    (result as any)?.slug,
+    (result as any)?.domain,
+    (result as any)?.customDomain,
+  ].filter(Boolean) as string[];
 
-    void CacheInvalidation.invalidateStoreSettings(String(tenantId), slugOrHosts);
-    void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+  void CacheInvalidation.invalidateStoreSettings(String(tenantId), slugOrHosts);
+  void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
+
+  if (pendingFilePath && (result as any)?.logo) {
     void TenantService.purgeStoreFaviconCache(result as any);
 
     if (oldLogoUrl && oldLogoUrl !== (result as any).logo) {

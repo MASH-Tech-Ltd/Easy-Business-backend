@@ -115,11 +115,16 @@ export const processImage = async (input: Buffer, kind: MediaKind): Promise<Proc
       ? { buffer: input, width: info.width, height: info.height, bytes: input.length }
       : await toWebp(input, profile.maxWidth, profile.maxHeight, profile);
 
-    const variants = [] as ProcessedImage['variants'];
-    for (const w of VARIANT_WIDTHS) {
-      const out = await toWebp(input, w, w, profile);
-      variants.push({ ...out, variantWidth: w });
-    }
+    const variants: ProcessedImage['variants'] = await Promise.all(
+      VARIANT_WIDTHS.map(async (w) => {
+        // Reuse main output directly when the box dimensions already match (e.g. avatar 400x400)
+        if (profile.maxWidth === w && profile.maxHeight === w) {
+          return { ...main, variantWidth: w };
+        }
+        const out = await toWebp(input, w, w, profile);
+        return { ...out, variantWidth: w };
+      }),
+    );
 
     return {
       main,

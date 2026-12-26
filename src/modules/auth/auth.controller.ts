@@ -113,6 +113,12 @@ const clearAllAuthCookies = (res: Response, role?: string) => {
   }
 };
 
+const checkSubdomain = asyncHandler(async (req: Request, res: Response) => {
+  const rawSubdomain = typeof req.query.subdomain === 'string' ? req.query.subdomain : '';
+  const result = await AuthService.checkSubdomainAvailability(rawSubdomain);
+  ApiResponse.sendSuccess(res, 200, result.message, result);
+});
+
 const register = asyncHandler(async (req: Request, res: Response) => {
   const trackingContext = {
     clientIpAddress: getClientIp(req),
@@ -156,7 +162,15 @@ const register = asyncHandler(async (req: Request, res: Response) => {
 });
 
 const login = asyncHandler(async (req: Request, res: Response) => {
-  const result = await AuthService.login(req.body);
+  const clientIp = getClientIp(req);
+  const clientUA = (req.headers['user-agent'] as string) || 'Unknown';
+  const devInfo = parseDeviceInfo(clientUA);
+
+  const result = await AuthService.login(req.body, {
+    clientIp,
+    clientUA,
+    devInfo,
+  });
 
   if (result.requires2FA) {
     return ApiResponse.sendSuccess(res, 200, '2FA code required', {
@@ -166,79 +180,48 @@ const login = asyncHandler(async (req: Request, res: Response) => {
     });
   }
 
+  if (result.deviceBanned) {
+    clearAllAuthCookies(res, result.role === 'super_admin' ? 'super_admin' : 'tenant_admin');
+    return ApiResponse.sendError(
+      res,
+      403,
+      result.bannedReason
+        ? `This device has been banned: ${result.bannedReason}`
+        : 'This device has been banned by platform administration.'
+    );
+  }
+
   const { refreshToken, ...others } = result;
 
   const isSuperAdmin = others.user.role === 'super_admin';
   const rCookieName = isSuperAdmin ? '_super_r_tkn' : '_merchant_r_tkn';
   const xCookieName = isSuperAdmin ? '_super_x_tkn' : '_merchant_x_tkn';
 
-  // Check if this device is banned before issuing cookies
-  const clientIp = getClientIp(req);
-  const clientUA = (req.headers['user-agent'] as string) || 'Unknown';
-  const devInfo = parseDeviceInfo(clientUA);
-
-  const userDoc = await User.findById(others.user._id).select('loginDevices').lean();
-  const matchedDevice = (userDoc?.loginDevices || []).find(
-    (d: any) => d.deviceKey === devInfo.deviceKey
-  );
-  if (matchedDevice?.isBanned) {
-    clearAllAuthCookies(res, isSuperAdmin ? 'super_admin' : 'tenant_admin');
-    return ApiResponse.sendError(
-      res,
-      403,
-      matchedDevice.bannedReason
-        ? `This device has been banned: ${matchedDevice.bannedReason}`
-        : 'This device has been banned by platform administration.'
-    );
-  }
-
   clearLegacyDomainCookies(res);
   res.cookie(rCookieName, refreshToken, COOKIE_OPTIONS);
   res.cookie(xCookieName, others.accessToken, COOKIE_OPTIONS);
 
-  // Automatically record Visitor Log entry & update user's last login/device history
-  try {
-    const roleName = isSuperAdmin ? 'Super Admin' : (others.user.role === 'tenant_admin' ? 'Merchant' : 'Customer');
-    const nowDate = new Date();
-    const existingDevices = Array.isArray(userDoc?.loginDevices) ? [...userDoc.loginDevices] : [];
-    const filteredDevices = existingDevices.filter((d: any) => d.deviceKey !== devInfo.deviceKey);
-    filteredDevices.push({
-      deviceKey: devInfo.deviceKey,
-      userAgent: devInfo.userAgent,
-      browser: devInfo.browser,
-      os: devInfo.os,
-      deviceType: devInfo.deviceType,
-      ipAddress: clientIp,
-      lastLoginAt: nowDate,
-      isBanned: false,
-    });
-    const cappedDevices = filteredDevices.slice(-15);
-
-    await Promise.all([
-      VisitorLog.create({
-        role: roleName,
-        ipAddress: clientIp,
-        userAgent: clientUA,
-        storeName: (others.user as any).storeName || others.user.name || 'Platform',
-        ownerName: others.user.name || others.user.email,
-      }),
-      User.updateOne(
-        { _id: others.user._id },
-        {
-          lastLoginAt: nowDate,
-          lastLoginIp: clientIp,
-          lastLoginDevice: clientUA,
-          loginDevices: cappedDevices,
-        }
-      ),
-    ]);
-  } catch (err) {
-    console.error('Failed to record visitor log:', err);
-  }
-
   ApiResponse.sendSuccess(res, 200, 'User logged in successfully', {
     ...others,
     refreshToken,
+  });
+
+  // Record Visitor Log asynchronously so analytics writes never delay login response
+  setImmediate(() => {
+    const roleName = isSuperAdmin
+      ? 'Super Admin'
+      : others.user.role === 'tenant_admin'
+        ? 'Merchant'
+        : 'Customer';
+    VisitorLog.create({
+      role: roleName,
+      ipAddress: clientIp,
+      userAgent: clientUA,
+      storeName: (others.user as any).storeName || others.user.name || 'Platform',
+      ownerName: others.user.name || others.user.email,
+    }).catch((err) => {
+      console.error('Failed to record visitor log:', err);
+    });
   });
 });
 
@@ -370,6 +353,7 @@ const verify2FALogin = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const AuthController = {
+  checkSubdomain,
   register,
   login,
   forgotPassword,

@@ -15,6 +15,11 @@ import QRCode from 'qrcode';
 
 import mongoose from 'mongoose';
 import { Tenant } from '../tenant/tenant.model';
+import {
+  deriveSubdomainFromStoreName,
+  RESERVED_SUBDOMAINS,
+  validateSubdomainFormat,
+} from '../tenant/subdomain.utils';
 import slugify from 'slugify';
 import { Subscription } from '../subscription/subscription.model';
 import { syncSubscriptionAddonCredits } from '../subscription/subscription.service';
@@ -40,8 +45,98 @@ const assertMerchantNotBanned = async (user: any) => {
 };
 
 
+const buildSubdomainSuggestions = async (baseRaw: string): Promise<string[]> => {
+  const compact = (baseRaw || '').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 26);
+  if (compact.length < 2) return [];
+
+  const randSuffix = Math.floor(10 + Math.random() * 89);
+  const rawCandidates = [
+    `${compact}bd`,
+    `${compact}shop`,
+    `${compact}store`,
+    `${compact}mart`,
+    `${compact}${randSuffix}`,
+  ];
+
+  const validCandidates = Array.from(new Set(rawCandidates)).filter(
+    (candidate) => validateSubdomainFormat(candidate).valid
+  );
+  if (validCandidates.length === 0) return [];
+
+  const existingDocs = await Tenant.find({ slug: { $in: validCandidates } })
+    .select('slug')
+    .lean();
+  const takenSet = new Set(existingDocs.map((doc: any) => doc.slug));
+
+  return validCandidates.filter((c) => !takenSet.has(c)).slice(0, 3);
+};
+
+const checkSubdomainAvailability = async (rawSubdomain: string) => {
+  const displayBaseDomain =
+    config.app.baseDomain && config.app.baseDomain !== 'localhost'
+      ? config.app.baseDomain
+      : 'masheco.com';
+
+  const check = validateSubdomainFormat(rawSubdomain);
+
+  if (!check.valid) {
+    if (check.code === 'RESERVED') {
+      const suggestions = await buildSubdomainSuggestions(check.normalized);
+      return {
+        available: false,
+        validFormat: true,
+        reserved: true,
+        subdomain: check.normalized,
+        fullDomain: `${check.normalized}.${displayBaseDomain}`,
+        message: 'This subdomain is reserved. Please try another name.',
+        suggestions,
+      };
+    }
+
+    return {
+      available: false,
+      validFormat: false,
+      subdomain: check.normalized,
+      message: check.message || 'Invalid subdomain format.',
+      suggestions: [] as string[],
+    };
+  }
+
+  const slug = check.normalized;
+  const domainMatches: Record<string, any>[] = [{ slug }, { domain: slug }];
+  if (config.app.baseDomain && config.app.baseDomain !== 'localhost') {
+    const fqdn = `${slug}.${config.app.baseDomain}`;
+    domainMatches.push({ domain: fqdn }, { customDomain: fqdn });
+  }
+
+  const existingTenant = await Tenant.findOne({ $or: domainMatches })
+    .select('_id')
+    .lean();
+
+  if (existingTenant) {
+    const suggestions = await buildSubdomainSuggestions(slug);
+    return {
+      available: false,
+      validFormat: true,
+      subdomain: slug,
+      fullDomain: `${slug}.${displayBaseDomain}`,
+      message: 'This subdomain is already taken.',
+      suggestions,
+    };
+  }
+
+  return {
+    available: true,
+    validFormat: true,
+    subdomain: slug,
+    fullDomain: `${slug}.${displayBaseDomain}`,
+    message: 'Subdomain is available!',
+    suggestions: [] as string[],
+  };
+};
+
 const register = async (
-  payload: Partial<IUser> & { storeName?: string; referralCode?: string; fbp?: string; fbc?: string; eventSourceUrl?: string },
+  payload: Partial<IUser> & { storeName?: string; subdomain?: string; referralCode?: string; fbp?: string; fbc?: string; eventSourceUrl?: string },
   trackingContext?: Partial<PlatformTrackingUserContext> & { eventSourceUrl?: string }
 ): Promise<{ user: any; accessToken: string; refreshToken: string; trackingEvents?: any }> => {
   // CRITICAL SECURITY FIX: Check if public registration is globally enabled
@@ -116,19 +211,60 @@ const register = async (
     // Distinguish between Store/Business Name and Owner/User Name
     const rawStoreName = payload.storeName?.trim() || '';
     const rawOwnerName = payload.name?.trim() || '';
+    const requestedSubdomain = typeof payload.subdomain === 'string' ? payload.subdomain.trim() : '';
     const storeName = rawStoreName || rawOwnerName || 'My Store';
     const ownerName = rawOwnerName || rawStoreName || 'Store Owner';
 
     delete payload.storeName;
+    delete payload.subdomain;
     payload.name = ownerName;
 
-    // Prepare tenant creation
+    // Prepare tenant creation & resolve subdomain slug
     let tenantId = null;
     let createdTenant = null;
+    let slug = '';
 
-    const baseSlug = slugify(storeName, { lower: true, strict: true }) || 'store';
-    const uniqueSuffix = Math.floor(1000 + Math.random() * 9000);
-    const slug = `${baseSlug}-${uniqueSuffix}`;
+    if (requestedSubdomain) {
+      const subValidation = validateSubdomainFormat(requestedSubdomain);
+      if (!subValidation.valid) {
+        throw new CustomError(400, subValidation.message || 'Invalid subdomain format.');
+      }
+
+      const candidateSlug = subValidation.normalized;
+      const domainChecks: Record<string, any>[] = [{ slug: candidateSlug }, { domain: candidateSlug }];
+      if (config.app.baseDomain && config.app.baseDomain !== 'localhost') {
+        const fqdn = `${candidateSlug}.${config.app.baseDomain}`;
+        domainChecks.push({ domain: fqdn }, { customDomain: fqdn });
+      }
+
+      const existingSlugTenant = await Tenant.findOne({ $or: domainChecks })
+        .select('_id')
+        .session(session);
+
+      if (existingSlugTenant) {
+        throw new CustomError(409, `The subdomain "${candidateSlug}" is already taken. Please choose another subdomain.`);
+      }
+
+      slug = candidateSlug;
+    } else {
+      // Optional subdomain left blank: try clean compact slug first, then fallback to suffixed slug
+      const cleanDerived = deriveSubdomainFromStoreName(storeName);
+      if (validateSubdomainFormat(cleanDerived).valid) {
+        const cleanTaken = await Tenant.findOne({ slug: cleanDerived }).select('_id').session(session);
+        if (!cleanTaken) {
+          slug = cleanDerived;
+        }
+      }
+
+      if (!slug) {
+        let baseSlug = slugify(storeName, { lower: true, strict: true }) || 'store';
+        if (RESERVED_SUBDOMAINS.has(baseSlug)) {
+          baseSlug = `${baseSlug}-store`;
+        }
+        const uniqueSuffix = Math.floor(1000 + Math.random() * 9000);
+        slug = `${baseSlug.slice(0, 34)}-${uniqueSuffix}`;
+      }
+    }
 
     const tenant = new Tenant({
       name: storeName,
@@ -441,22 +577,51 @@ const register = async (
   }
 };
 
-const login = async (payload: Partial<IUser>): Promise<any> => {
+interface LoginDeviceContext {
+  clientIp: string;
+  clientUA: string;
+  devInfo: {
+    deviceKey: string;
+    browser: string;
+    os: string;
+    deviceType: string;
+    userAgent: string;
+  };
+}
+
+// Valid 60-char bcrypt hash used only to equalize timing on unknown email lookups
+const DUMMY_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8p3G6v3R7H2Y8M3q9Z6L5W1N4V0K2e';
+
+const login = async (payload: Partial<IUser>, deviceContext?: LoginDeviceContext): Promise<any> => {
   const { email, password, code } = payload;
   const user = await User.findOne({ email: email as string }).select('+password +twoFactorSecret +twoFactorRecoveryCodes');
   
   if (!user || !user.password) {
     // Run a dummy compare to mitigate timing attacks (prevent user enumeration)
-    await bcrypt.compare(password as string, '$2b$12$dummyhashthatis29charslo');
+    await bcrypt.compare(password as string, DUMMY_BCRYPT_HASH);
     throw new CustomError(401, 'Invalid email or password');
   }
 
-  const isPasswordMatch = await bcrypt.compare(password as string, user.password);
+  // Overlap Tenant lookup (network I/O) in parallel with bcrypt.compare (CPU worker thread)
+  // so ban check + store branding fetch add 0ms extra wall-clock latency
+  const tenantLookupPromise = user.tenantId
+    ? Tenant.findById(user.tenantId).select('name slug logo status').lean()
+    : user.role === 'tenant_admin'
+      ? Tenant.findOne({ ownerId: user._id }).select('name slug logo status').lean()
+      : Promise.resolve(null);
+
+  const [isPasswordMatch, tenant] = await Promise.all([
+    bcrypt.compare(password as string, user.password),
+    tenantLookupPromise.catch(() => null),
+  ]);
+
   if (!isPasswordMatch) {
     throw new CustomError(401, 'Invalid email or password');
   }
 
-  await assertMerchantNotBanned(user);
+  if (user.role === 'tenant_admin' && tenant?.status === 'banned') {
+    throw new CustomError(403, 'Your merchant account has been banned. Please contact support.');
+  }
 
   // Check 2FA requirement
   if (user.twoFactorEnabled) {
@@ -495,6 +660,20 @@ const login = async (payload: Partial<IUser>): Promise<any> => {
     }
   }
 
+  // Check device ban directly on the already-fetched user document (avoids redundant User.findById)
+  if (deviceContext?.devInfo) {
+    const matchedDevice = (user.loginDevices || []).find(
+      (d: any) => d.deviceKey === deviceContext.devInfo.deviceKey
+    );
+    if (matchedDevice?.isBanned) {
+      return {
+        deviceBanned: true,
+        bannedReason: matchedDevice.bannedReason,
+        role: user.role,
+      };
+    }
+  }
+
   const familyId = crypto.randomBytes(8).toString('hex');
 
   const jwtPayload = {
@@ -518,30 +697,49 @@ const login = async (payload: Partial<IUser>): Promise<any> => {
   delete userObj.twoFactorSecret;
   delete userObj.twoFactorRecoveryCodes;
 
-  if (user.tenantId) {
-    try {
-      const tenant = await Tenant.findById(user.tenantId).select('name slug logo');
-      if (tenant) {
-        (userObj as any).storeName = tenant.name;
-        (userObj as any).tenantSlug = tenant.slug;
-        (userObj as any).storeLogo = tenant.logo;
-      }
-    } catch (err) {
-      console.error('Failed to attach tenant name in login:', err);
-    }
+  if (tenant) {
+    (userObj as any).storeName = tenant.name;
+    (userObj as any).tenantSlug = tenant.slug;
+    (userObj as any).storeLogo = tenant.logo;
   }
 
-  await User.updateOne(
-    { _id: user._id },
-    {
-      $push: {
-        refreshTokens: {
-          $each: [{ token: refreshToken, familyId }],
-          $slice: -2 // Allow up to 2 concurrent devices
-        }
-      }
-    }
-  );
+  // Combine refreshToken rotation AND device/login metadata update into ONE single User.updateOne
+  const updateDoc: Record<string, any> = {
+    $push: {
+      refreshTokens: {
+        $each: [{ token: refreshToken, familyId }],
+        $slice: -2, // Allow up to 2 concurrent devices
+      },
+    },
+  };
+
+  if (deviceContext) {
+    const nowDate = new Date();
+    const existingDevices = Array.isArray(user.loginDevices)
+      ? user.loginDevices.map((d: any) => (d.toObject ? d.toObject() : d))
+      : [];
+    const filteredDevices = existingDevices.filter(
+      (d: any) => d.deviceKey !== deviceContext.devInfo.deviceKey
+    );
+    filteredDevices.push({
+      deviceKey: deviceContext.devInfo.deviceKey,
+      userAgent: deviceContext.devInfo.userAgent,
+      browser: deviceContext.devInfo.browser,
+      os: deviceContext.devInfo.os,
+      deviceType: deviceContext.devInfo.deviceType,
+      ipAddress: deviceContext.clientIp,
+      lastLoginAt: nowDate,
+      isBanned: false,
+    });
+    updateDoc.$set = {
+      lastLoginAt: nowDate,
+      lastLoginIp: deviceContext.clientIp,
+      lastLoginDevice: deviceContext.clientUA,
+      loginDevices: filteredDevices.slice(-15),
+    };
+  }
+
+  await User.updateOne({ _id: user._id }, updateDoc);
 
   return {
     accessToken,
@@ -1012,6 +1210,7 @@ const logout = async (token: string) => {
 };
 
 export const AuthService = {
+  checkSubdomainAvailability,
   register,
   login,
   forgotPassword,

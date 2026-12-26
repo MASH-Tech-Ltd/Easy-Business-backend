@@ -16,7 +16,10 @@ import { CacheService } from '../../services/cache/cache.service';
 import { CacheKeys } from '../../services/cache/cache.keys';
 
 
-const notifySubscriptionUpdate = async (tenantId?: string) => {
+const notifySubscriptionUpdate = async (
+  tenantId?: string,
+  preloaded?: { ownerId?: any; superAdminIds?: string[] }
+) => {
   if (tenantId) {
     void CacheService.delMany([
       CacheKeys.storeMySubscription(tenantId),
@@ -26,14 +29,20 @@ const notifySubscriptionUpdate = async (tenantId?: string) => {
   }
   try {
     const io = require('../../socket').getIO();
-    const superAdmins = await User.find({ role: 'super_admin' });
-    for (const admin of superAdmins) {
-      io.to('user_' + admin._id.toString()).emit('refresh_subscriptions');
+    const superAdminIds =
+      preloaded?.superAdminIds ??
+      (await User.find({ role: 'super_admin' }).select('_id').lean()).map((a: any) => String(a._id));
+    for (const adminId of superAdminIds) {
+      io.to('user_' + adminId).emit('refresh_subscriptions');
     }
     if (tenantId) {
-      const tenant = await Tenant.findById(tenantId);
-      if (tenant && tenant.ownerId) {
-        io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
+      let ownerId = preloaded?.ownerId;
+      if (ownerId === undefined) {
+        const tenant = await Tenant.findById(tenantId).select('ownerId').lean();
+        ownerId = tenant?.ownerId;
+      }
+      if (ownerId) {
+        io.to('user_' + ownerId.toString()).emit('refresh_subscriptions');
       }
     }
   } catch (error) {}
@@ -512,27 +521,33 @@ const requestPackage = async (
   activationType: 'immediate' | 'queue' = 'immediate',
   trackingContext?: Partial<PlatformTrackingUserContext> & { eventSourceUrl?: string }
 ): Promise<any> => {
-  const selectedPackage = await Package.findById(packageId);
+  // Run all 4 read validations in parallel in a single MongoDB round-trip
+  const [selectedPackage, existingPending, tenant, priorPaidSub] = await Promise.all([
+    Package.findById(packageId).lean(),
+    Subscription.findOne({ tenantId, status: 'pending' }).select('_id').lean(),
+    Tenant.findById(tenantId)
+      .select('name domain slug customDomain ownerId contactEmail contactPhone referralDiscount')
+      .lean(),
+    Subscription.findOne({
+      tenantId,
+      status: { $in: ['active', 'expired', 'cancelled'] },
+      isTrial: { $ne: true },
+    })
+      .select('_id')
+      .lean(),
+  ]);
+
   if (!selectedPackage) {
     throw new CustomError(404, 'Package not found');
   }
 
-  const existingPending = await Subscription.findOne({ tenantId, status: 'pending' });
   if (existingPending) {
     throw new CustomError(400, 'You already have a pending subscription request');
   }
 
-  const tenant = await Tenant.findById(tenantId);
   let paidAmount = selectedPackage.price;
-  let originalPrice = selectedPackage.price;
+  const originalPrice = selectedPackage.price;
   let discountApplied: any = undefined;
-
-  // Check if tenant has already had an active, expired, or past paid subscription
-  const priorPaidSub = await Subscription.findOne({
-    tenantId,
-    status: { $in: ['active', 'expired', 'cancelled'] },
-    isTrial: { $ne: true },
-  });
   const hasPriorPaidSub = Boolean(priorPaidSub);
 
   // Referral discount only applies for the very first subscription when never used before
@@ -563,30 +578,12 @@ const requestPackage = async (
     discountApplied,
   });
 
-  if (tenant && tenant.ownerId) {
-    await notificationService.createNotification(
-      tenant.ownerId,
-      'SUBSCRIPTION_PENDING',
-      'Subscription Request Pending',
-      `Your request for ${selectedPackage.name} has been received and is pending approval.`,
-      subscription._id,
-      tenantId
-    );
-
-    const superAdmins = await User.find({ role: 'super_admin' });
-    for (const admin of superAdmins) {
-      await notificationService.createNotification(
-        admin._id,
-        'SUBSCRIPTION_REQUESTED',
-        'New Subscription Request',
-        `Tenant ${tenant.name || tenant.domain || 'unknown'} has requested a subscription to ${selectedPackage.name}.`,
-        subscription._id,
-        tenantId
-      );
-    }
-  }
-
-  await notifySubscriptionUpdate((subscription as any)?.tenantId?.toString());
+  const tidStr = String(tenantId);
+  void CacheService.delMany([
+    CacheKeys.storeMySubscription(tidStr),
+    CacheKeys.storeSubscription(tidStr),
+    CacheKeys.storeStatus(tidStr),
+  ]);
 
   // Track InitiateCheckout via Meta CAPI and return exact matching eventId to client
   const minuteBucket = Math.floor(Date.now() / 60000);
@@ -600,39 +597,77 @@ const requestPackage = async (
     num_items: 1,
   };
 
-  try {
-    let ownerEmail = tenant?.contactEmail;
-    let ownerPhone = tenant?.contactPhone;
-    let ownerName = tenant?.name;
-    if (tenant?.ownerId) {
-      const owner = await User.findById(tenant.ownerId).select('email phone name').lean();
-      if (owner) {
-        ownerEmail = ownerEmail || owner.email;
-        ownerPhone = ownerPhone || (owner as any).phone;
-        ownerName = ownerName || owner.name;
-      }
-    }
+  // Dispatch in-app notifications, socket sync, and Meta CAPI asynchronously off the critical path
+  setImmediate(async () => {
+    try {
+      const [superAdmins, owner] = await Promise.all([
+        User.find({ role: 'super_admin' }).select('_id').lean(),
+        tenant?.ownerId
+          ? User.findById(tenant.ownerId).select('email phone name').lean()
+          : Promise.resolve(null),
+      ]);
 
-    PlatformCapiService.trackPlatformEvent({
-      eventName: 'InitiateCheckout',
-      eventId: initiateCheckoutEventId,
-      eventSourceUrl: trackingContext?.eventSourceUrl || '',
-      user: {
-        email: ownerEmail,
-        phone: ownerPhone,
-        name: ownerName,
-        externalId: tenantId?.toString(),
-        country: 'bd',
-        clientIpAddress: trackingContext?.clientIpAddress,
-        clientUserAgent: trackingContext?.clientUserAgent,
-        fbp: trackingContext?.fbp,
-        fbc: trackingContext?.fbc,
-      },
-      customData: checkoutCustomData,
-    }).catch(() => undefined);
-  } catch {
-    // Non-fatal
-  }
+      const superAdminIds = superAdmins.map((a: any) => String(a._id));
+
+      if (tenant) {
+        const notifTasks: Promise<any>[] = [];
+        if (tenant.ownerId) {
+          notifTasks.push(
+            notificationService.createNotification(
+              tenant.ownerId,
+              'SUBSCRIPTION_PENDING',
+              'Subscription Request Pending',
+              `Your request for ${selectedPackage.name} has been received and is pending approval.`,
+              subscription._id,
+              tenantId
+            )
+          );
+        }
+        for (const admin of superAdmins) {
+          notifTasks.push(
+            notificationService.createNotification(
+              admin._id,
+              'SUBSCRIPTION_REQUESTED',
+              'New Subscription Request',
+              `Tenant ${tenant.name || tenant.domain || 'unknown'} has requested a subscription to ${selectedPackage.name}.`,
+              subscription._id,
+              tenantId
+            )
+          );
+        }
+        await Promise.allSettled(notifTasks);
+      }
+
+      await notifySubscriptionUpdate(tidStr, {
+        ownerId: tenant?.ownerId ?? null,
+        superAdminIds,
+      });
+
+      const ownerEmail = tenant?.contactEmail || owner?.email;
+      const ownerPhone = tenant?.contactPhone || (owner as any)?.phone;
+      const ownerName = tenant?.name || owner?.name;
+
+      PlatformCapiService.trackPlatformEvent({
+        eventName: 'InitiateCheckout',
+        eventId: initiateCheckoutEventId,
+        eventSourceUrl: trackingContext?.eventSourceUrl || '',
+        user: {
+          email: ownerEmail,
+          phone: ownerPhone,
+          name: ownerName,
+          externalId: tidStr,
+          country: 'bd',
+          clientIpAddress: trackingContext?.clientIpAddress,
+          clientUserAgent: trackingContext?.clientUserAgent,
+          fbp: trackingContext?.fbp,
+          fbc: trackingContext?.fbc,
+        },
+        customData: checkoutCustomData,
+      }).catch(() => undefined);
+    } catch (bgErr) {
+      console.error('[requestPackage] Background notification/tracking error:', bgErr);
+    }
+  });
 
   const subObj = subscription.toObject ? subscription.toObject() : { ...subscription };
   return {

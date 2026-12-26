@@ -7,37 +7,55 @@ import {
   isInternalOrWhitelistedIp,
 } from "../utils/ipHelper";
 import config from "../config/index";
+import { CacheService } from "../services/cache/cache.service";
+import { CacheKeys } from "../services/cache/cache.keys";
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Blocked IPs Cache  (rebuilt from DB every 60s; bounded by DB size)
 // ──────────────────────────────────────────────────────────────────────────────
 let blockedIpsCache: Set<string> = new Set();
 let lastCacheUpdate = 0;
+let refreshInFlight: Promise<void> | null = null;
 const BLOCKED_IP_CACHE_TTL = 60 * 1000; // 1 minute
 
 export const refreshBlockedIpsCache = async () => {
-  try {
-    const blocked = await BlockedIp.find({
-      $or: [
-        { expiresAt: { $exists: false } },
-        { expiresAt: { $gt: new Date() } },
-      ],
-    }).select("ipAddress");
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const blocked = await BlockedIp.find({
+        $or: [
+          { expiresAt: { $exists: false } },
+          { expiresAt: null },
+          { expiresAt: { $gt: new Date() } },
+        ],
+      })
+        .select("ipAddress")
+        .lean();
 
-    // Exclude any internal, loopback, or Cloudflare proxy edge IPs from the active block cache
-    const validBlockedIps = blocked
-      .map((b) => b.ipAddress)
-      .filter((ip) => !isInternalOrWhitelistedIp(ip));
+      // Exclude any internal, loopback, or Cloudflare proxy edge IPs from the active block cache
+      const validBlockedIps = blocked
+        .map((b) => b.ipAddress)
+        .filter((ip) => !isInternalOrWhitelistedIp(ip));
 
-    blockedIpsCache = new Set(validBlockedIps); // Full replacement — always bounded by DB
-    lastCacheUpdate = Date.now();
-  } catch (error) {
-    console.error("Failed to refresh Blocked IPs cache:", error);
-  }
+      blockedIpsCache = new Set(validBlockedIps); // Full replacement — always bounded by DB
+      lastCacheUpdate = Date.now();
+    } catch (error) {
+      console.error("Failed to refresh Blocked IPs cache:", error);
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+};
+
+export const addIpToBlockedCache = (ip: string) => {
+  blockedIpsCache.add(ip);
+  void CacheService.bumpVersion(CacheKeys.systemBlockedIpsVersion());
 };
 
 export const unblockIpFromCache = (ip: string) => {
   blockedIpsCache.delete(ip);
+  void CacheService.bumpVersion(CacheKeys.systemBlockedIpsVersion());
 };
 
 export const ipBlocklistMiddleware = async (
@@ -57,9 +75,13 @@ export const ipBlocklistMiddleware = async (
     return next();
   }
 
-  // Refresh cache if stale (non-blocking — awaited here intentionally for correctness)
+  // Refresh cache when stale: block only on very first cold boot, refresh asynchronously afterwards
   if (Date.now() - lastCacheUpdate > BLOCKED_IP_CACHE_TTL) {
-    await refreshBlockedIpsCache();
+    if (lastCacheUpdate === 0) {
+      await refreshBlockedIpsCache();
+    } else {
+      void refreshBlockedIpsCache();
+    }
   }
 
   if (blockedIpsCache.has(ip)) {
@@ -291,7 +313,7 @@ export const directClientBlockMiddleware = async (
         });
 
         // 3. Immediately update in-memory cache to block all subsequent requests instantly
-        blockedIpsCache.add(ip);
+        addIpToBlockedCache(ip);
 
         console.warn(
           `[SECURITY] Immediate IP Block: IP ${ip} blocked permanently due to ${directClientCheck.toolName} in production`,
@@ -467,7 +489,7 @@ export const attackDetectionMiddleware = async (
           },
           { upsert: true, returnDocument: "after" },
         );
-        blockedIpsCache.add(ip);
+        addIpToBlockedCache(ip);
         warningCache.delete(ip); // Free memory immediately after block
         return res
           .status(403)

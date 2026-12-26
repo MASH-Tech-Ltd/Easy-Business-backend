@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { AuthController } from './auth.controller';
 import { validate, validateRegister, registerSchema, loginSchema, forgotPasswordSchema, resetPasswordSchema } from './auth.validation';
-import { authLimiter, customRateLimit } from '../../middleware/rateLimiter';
+import { authLimiter, searchLimiter, customRateLimit } from '../../middleware/rateLimiter';
 
 const router = Router();
+
+// Public real-time subdomain availability check (uses searchLimiter 300/15min so debounced typing never trips authLimiter)
+router.get('/check-subdomain', searchLimiter, AuthController.checkSubdomain);
 
 // Apply auth rate limit to all auth routes
 router.use(authLimiter);

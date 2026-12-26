@@ -50,16 +50,18 @@ const updateProfile = asyncHandler(async (req: Request, res: Response) => {
   const pendingFilePath = req.file?.path;
 
   if (pendingFilePath) {
-    const oldUser = await UserService.getUserById(userId);
-    if (oldUser && oldUser.avatar && (oldUser.avatar.public_id || oldUser.avatar.secure_url)) {
+    const [oldUser, uploadResult] = await Promise.all([
+      User.findById(userId).select('avatar').lean(),
+      MediaService.uploadImage(req, pendingFilePath, {
+        tenantId,
+        kind: 'avatar',
+        userId,
+      }),
+    ]);
+
+    if (oldUser?.avatar && (oldUser.avatar.public_id || oldUser.avatar.secure_url)) {
       oldAvatar = oldUser.avatar;
     }
-
-    const uploadResult = await MediaService.uploadImage(req, pendingFilePath, {
-      tenantId,
-      kind: 'avatar',
-      userId,
-    });
 
     updatePayload.avatar = {
       public_id: uploadResult.public_id,
@@ -70,27 +72,30 @@ const updateProfile = asyncHandler(async (req: Request, res: Response) => {
 
   const result = await UserService.updateProfile(userId, updatePayload);
 
-  if (pendingFilePath && result?.avatar) {
-    if (oldAvatar && oldAvatar.public_id !== result.avatar.public_id) {
-      MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch((err) =>
-        console.error("Failed to delete old avatar:", err)
-      );
-    }
-
-    try {
-      const io = getIO();
-      io.to(`user_${String(userId)}`).emit('user_avatar_updated', {
-        userId: String(userId),
-        avatar: result.avatar,
-      });
-      const superAdmins = await User.find({ role: 'super_admin' }).select('_id').lean();
-      for (const admin of superAdmins) {
-        io.to(`user_${String(admin._id)}`).emit('refresh_tenants');
-      }
-    } catch {}
-  }
-
   ApiResponse.sendSuccess(res, 200, "Profile updated successfully", result);
+
+  if (pendingFilePath && result?.avatar) {
+    const updatedAvatar = result.avatar;
+    setImmediate(async () => {
+      if (oldAvatar && oldAvatar.public_id !== updatedAvatar.public_id) {
+        MediaService.deleteImages([oldAvatar], { tenantId, reason: 'avatar_update' }).catch((err) =>
+          console.error("Failed to delete old avatar:", err)
+        );
+      }
+
+      try {
+        const io = getIO();
+        io.to(`user_${String(userId)}`).emit('user_avatar_updated', {
+          userId: String(userId),
+          avatar: updatedAvatar,
+        });
+        const superAdmins = await User.find({ role: 'super_admin' }).select('_id').lean();
+        for (const admin of superAdmins) {
+          io.to(`user_${String(admin._id)}`).emit('refresh_tenants');
+        }
+      } catch {}
+    });
+  }
 });
 
 const getAllUsers = asyncHandler(async (req: Request, res: Response) => {

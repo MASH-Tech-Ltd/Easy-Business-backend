@@ -10,7 +10,7 @@ import { SecurityLog, BlockedIp, VisitorLog } from "./security.model";
 import { GlobalSetting, DEFAULT_DEMO_VIDEOS } from "./globalSetting.model";
 import { Tenant } from "../tenant/tenant.model";
 import { isCloudflareProxyIp, isInternalOrWhitelistedIp, getClientIp } from "../../utils/ipHelper";
-import { unblockIpFromCache, refreshBlockedIpsCache } from "../../middleware/security.middleware";
+import { unblockIpFromCache, addIpToBlockedCache, refreshBlockedIpsCache } from "../../middleware/security.middleware";
 import { runBackup } from "../../database/backup.cron";
 import { BackupLogModel } from "../../database/backupLog.model";
 import config from "../../config";
@@ -462,138 +462,207 @@ const getLogs = asyncHandler(async (req: Request, res: Response) => {
 });
 
 let secondaryDbConn: mongoose.Connection | null = null;
+let secondaryConnFailedAt = 0;
+let dbStatsRefreshInFlight: Promise<any> | null = null;
+
+const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+  let timer: NodeJS.Timeout;
+  const timeoutPromise = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+};
+
 const getSecondaryConnection = async (): Promise<mongoose.Connection | null> => {
   const backupMongoUri = config.database.backupUrl || process.env.BACKUP_DATABASE_URL;
   if (!backupMongoUri) return null;
   if (secondaryDbConn && secondaryDbConn.readyState === 1) {
     return secondaryDbConn;
   }
+  // Avoid hammering an unreachable remote secondary cluster on consecutive requests
+  if (Date.now() - secondaryConnFailedAt < 30_000) {
+    return null;
+  }
   try {
     secondaryDbConn = await mongoose.createConnection(backupMongoUri, {
-      serverSelectionTimeoutMS: 5000,
-      connectTimeoutMS: 8000,
+      serverSelectionTimeoutMS: 2500,
+      connectTimeoutMS: 3000,
+      socketTimeoutMS: 3500,
     }).asPromise();
     return secondaryDbConn;
   } catch (err: any) {
+    secondaryConnFailedAt = Date.now();
     console.warn("[Backup DB] Secondary cluster connection warning:", err?.message || err);
     return null;
   }
 };
 
-const getDatabaseStats = asyncHandler(async (req: Request, res: Response) => {
-  const cacheKey = "system:database:stats";
-  if (req.query.refresh !== "true") {
-    const cached = await CacheService.get<any>(cacheKey, { group: "other" });
-    if (cached) {
-      return ApiResponse.sendSuccess(res, 200, "Database stats retrieved", cached);
-    }
-  }
+const computeAndCacheDatabaseStats = async (): Promise<any> => {
+  if (dbStatsRefreshInFlight) return dbStatsRefreshInFlight;
 
-  const db = mongoose.connection.db;
-  let primaryStats: any = {};
-  let primaryCollections = 0;
-  let rawCols: any[] = [];
-  let rawBackupCols: any[] = [];
-  let missingInBackup: string[] = [];
-  let backupStats: any = {};
-  let backupCollections = 0;
+  dbStatsRefreshInFlight = (async () => {
+    try {
+      const db = mongoose.connection.db;
+      let primaryStats: any = {};
+      let primaryCollections = 0;
+      let rawCols: any[] = [];
+      let rawBackupCols: any[] = [];
+      let missingInBackup: string[] = [];
+      let backupStats: any = {};
+      let backupCollections = 0;
 
-  const [primaryRes, secondaryConn] = await Promise.all([
-    db
-      ? Promise.all([db.command({ dbStats: 1 }), db.listCollections().toArray()]).catch((e: any) => {
-          console.error("[Primary DB Stats] Error:", e.message);
+      const secondaryTask = withTimeout(
+        (async () => {
+          const conn = await getSecondaryConnection();
+          if (!conn || !conn.db) return null;
+          const [bStats, bCols] = await Promise.all([
+            conn.db.command({ dbStats: 1 }),
+            conn.db.listCollections({}, { nameOnly: true }).toArray(),
+          ]);
+          return { conn, bStats, bCols };
+        })().catch((secErr: any) => {
+          console.warn("[Backup DB Stats] Error querying secondary:", secErr.message);
           return null;
-        })
-      : Promise.resolve(null),
-    getSecondaryConnection().catch((secErr: any) => {
-      console.warn("[Backup DB Stats] Error connecting secondary:", secErr.message);
-      return null;
-    }),
-  ]);
+        }),
+        2500,
+        null,
+      );
 
-  if (primaryRes) {
-    primaryStats = primaryRes[0] || {};
-    rawCols = primaryRes[1] || [];
-    primaryCollections = rawCols.filter((c: any) => !c.name.startsWith("system.")).length;
-  }
-
-  try {
-    if (secondaryConn && secondaryConn.db) {
-      const [bStats, bCols] = await Promise.all([
-        secondaryConn.db.command({ dbStats: 1 }),
-        secondaryConn.db.listCollections().toArray(),
+      const [primaryRes, secondaryRes] = await Promise.all([
+        db
+          ? Promise.all([
+              db.command({ dbStats: 1 }),
+              db.listCollections({}, { nameOnly: true }).toArray(),
+            ]).catch((e: any) => {
+              console.error("[Primary DB Stats] Error:", e.message);
+              return null;
+            })
+          : Promise.resolve(null),
+        secondaryTask,
       ]);
-      backupStats = bStats;
-      rawBackupCols = bCols;
-      const primaryColls = rawCols.filter((c: any) => !c.name.startsWith("system.")).map((c: any) => c.name);
-      const backupColls = rawBackupCols.filter((c: any) => !c.name.startsWith("system.")).map((c: any) => c.name);
-      missingInBackup = primaryColls.filter((c: string) => !backupColls.includes(c));
 
-      if (missingInBackup.includes("backuplogs") && db) {
-        try {
-          const logs = await db.collection("backuplogs").find({}).toArray();
-          if (logs.length > 0) {
-            const secColl = secondaryConn.db.collection("backuplogs");
-            await secColl.deleteMany({});
-            await secColl.insertMany(logs, { ordered: false });
-            const [reStats, reCols] = await Promise.all([
-              secondaryConn.db.command({ dbStats: 1 }),
-              secondaryConn.db.listCollections().toArray(),
-            ]);
-            backupStats = reStats;
-            rawBackupCols = reCols;
-            missingInBackup = primaryColls.filter((c: string) => !rawBackupCols.map((x: any) => x.name).includes(c));
-          }
-        } catch (_) {}
+      if (primaryRes) {
+        primaryStats = primaryRes[0] || {};
+        rawCols = primaryRes[1] || [];
+        primaryCollections = rawCols.filter((c: any) => !c.name.startsWith("system.")).length;
       }
 
-      backupCollections = rawBackupCols.filter((c: any) => !c.name.startsWith("system.")).length;
+      const secondaryConn = secondaryRes?.conn || null;
+      if (secondaryRes) {
+        backupStats = secondaryRes.bStats || {};
+        rawBackupCols = secondaryRes.bCols || [];
+        const primaryColls = rawCols
+          .filter((c: any) => !c.name.startsWith("system."))
+          .map((c: any) => c.name);
+        const backupCollsSet = new Set(
+          rawBackupCols
+            .filter((c: any) => !c.name.startsWith("system."))
+            .map((c: any) => c.name),
+        );
+        missingInBackup = primaryColls.filter((c: string) => !backupCollsSet.has(c));
+        backupCollections = backupCollsSet.size;
+
+        // Sync missing backuplogs collection asynchronously in background — never block GET
+        if (missingInBackup.includes("backuplogs") && db && secondaryConn?.db) {
+          const secDb = secondaryConn.db;
+          setImmediate(async () => {
+            try {
+              const logs = await db.collection("backuplogs").find({}).limit(500).toArray();
+              if (logs.length > 0) {
+                const secColl = secDb.collection("backuplogs");
+                await secColl.deleteMany({});
+                await secColl.insertMany(logs, { ordered: false });
+              }
+            } catch {}
+          });
+        }
+      }
+
+      const primaryData = {
+        status: mongoose.connection.readyState === 1 ? "Connected" : "Disconnected",
+        storage: primaryStats.dataSize
+          ? `${(primaryStats.dataSize / 1024 / 1024).toFixed(2)} MB`
+          : "Unknown",
+        connections: mongoose.connection.readyState === 1 ? "Active" : "0",
+        collections: primaryCollections,
+        documents: primaryStats.objects || 0,
+        cluster: "MongoDB Primary Replica",
+      };
+
+      const backupConnected = Boolean(secondaryConn && secondaryConn.readyState === 1);
+      const isFullySynced = Boolean(
+        backupConnected &&
+          primaryStats.objects > 0 &&
+          backupStats.objects === primaryStats.objects &&
+          backupCollections === primaryCollections,
+      );
+
+      const backupData = {
+        status: backupConnected ? "Connected" : "Disconnected",
+        storage: backupStats.dataSize
+          ? `${(backupStats.dataSize / 1024 / 1024).toFixed(2)} MB`
+          : "0.00 MB",
+        connections: backupConnected ? "Active" : "0",
+        collections: backupCollections,
+        documents: backupStats.objects || 0,
+        cluster: secondaryConn?.name
+          ? `MongoDB Secondary (${secondaryConn.name})`
+          : "MongoDB Secondary Replica",
+        isSynced: isFullySynced,
+        syncDifference: (primaryStats.objects || 0) - (backupStats.objects || 0),
+        missingCollections: missingInBackup,
+      };
+
+      const responseData = {
+        ...primaryData,
+        primary: primaryData,
+        backup: backupData,
+        backupDb: backupData,
+      };
+
+      await Promise.all([
+        CacheService.set(CacheKeys.systemDatabaseStats(), responseData, {
+          ttlSeconds: 120,
+          group: "admin_dashboard",
+        }),
+        CacheService.set(CacheKeys.systemDatabaseStatsStale(), responseData, {
+          ttlSeconds: 900,
+          group: "admin_dashboard",
+        }),
+      ]);
+
+      return responseData;
+    } finally {
+      dbStatsRefreshInFlight = null;
     }
-  } catch (secErr: any) {
-    console.warn("[Backup DB Stats] Error querying secondary stats:", secErr.message);
+  })();
+
+  return dbStatsRefreshInFlight;
+};
+
+const getDatabaseStats = asyncHandler(async (req: Request, res: Response) => {
+  if (req.query.refresh !== "true") {
+    const fresh = await CacheService.get<any>(CacheKeys.systemDatabaseStats(), {
+      group: "admin_dashboard",
+    });
+    if (fresh) {
+      res.locals.cacheStatus = "HIT";
+      return ApiResponse.sendSuccess(res, 200, "Database stats retrieved", fresh);
+    }
+
+    // Stale-While-Revalidate: return warm snapshot immediately and refresh in background
+    const stale = await CacheService.get<any>(CacheKeys.systemDatabaseStatsStale(), {
+      group: "admin_dashboard",
+    });
+    if (stale) {
+      res.locals.cacheStatus = "HIT";
+      void computeAndCacheDatabaseStats();
+      return ApiResponse.sendSuccess(res, 200, "Database stats retrieved", stale);
+    }
   }
 
-  const primaryData = {
-    status: mongoose.connection.readyState === 1 ? "Connected" : "Disconnected",
-    storage: primaryStats.dataSize
-      ? `${(primaryStats.dataSize / 1024 / 1024).toFixed(2)} MB`
-      : "Unknown",
-    connections: mongoose.connection.readyState === 1 ? "Active" : "0",
-    collections: primaryCollections,
-    documents: primaryStats.objects || 0,
-    cluster: "MongoDB Primary Replica",
-  };
-
-  const backupConnected = Boolean(secondaryConn && secondaryConn.readyState === 1);
-  const isFullySynced = Boolean(
-    backupConnected &&
-      primaryStats.objects > 0 &&
-      backupStats.objects === primaryStats.objects &&
-      backupCollections === primaryCollections
-  );
-
-  const backupData = {
-    status: backupConnected ? "Connected" : "Disconnected",
-    storage: backupStats.dataSize
-      ? `${(backupStats.dataSize / 1024 / 1024).toFixed(2)} MB`
-      : "0.00 MB",
-    connections: backupConnected ? "Active" : "0",
-    collections: backupCollections,
-    documents: backupStats.objects || 0,
-    cluster: secondaryConn?.name ? `MongoDB Secondary (${secondaryConn.name})` : "MongoDB Secondary Replica",
-    isSynced: isFullySynced,
-    syncDifference: (primaryStats.objects || 0) - (backupStats.objects || 0),
-    missingCollections: missingInBackup,
-  };
-
-  const responseData = {
-    ...primaryData, // backward compatibility
-    primary: primaryData,
-    backup: backupData,
-    backupDb: backupData,
-  };
-
-  await CacheService.set(cacheKey, responseData, { ttlSeconds: 30, group: "other" });
+  res.locals.cacheStatus = "MISS";
+  const responseData = await computeAndCacheDatabaseStats();
   ApiResponse.sendSuccess(res, 200, "Database stats retrieved", responseData);
 });
 
@@ -639,45 +708,85 @@ const getSecurityLogs = asyncHandler(async (req: Request, res: Response) => {
   });
 });
 
-const getBlockedIps = asyncHandler(async (req: Request, res: Response) => {
-  const page = parseInt(req.query.page as string) || 1;
-  const limit = parseInt(req.query.limit as string) || 10;
-  const search = (req.query.search as string) || "";
+let lastStaleAutoBlockedSweepAt = 0;
+const STALE_AUTO_BLOCKED_SWEEP_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 
-  // Clean up any stale auto-blocked Cloudflare or internal/loopback IPs or false direct CLI blocks dynamically
-  const allBlocked = await BlockedIp.find({ type: "auto" });
-  const staleIpIds = allBlocked
-    .filter((b) =>
-      isInternalOrWhitelistedIp(b.ipAddress) ||
-      (b.reason && (b.reason.includes("Missing/Empty User-Agent") || b.reason.includes("Direct Missing/Empty")))
-    )
-    .map((b) => b._id);
-  if (staleIpIds.length > 0) {
-    await BlockedIp.deleteMany({ _id: { $in: staleIpIds } });
-    await refreshBlockedIpsCache();
-  }
+const sweepStaleAutoBlockedIpsInBackground = () => {
+  const now = Date.now();
+  if (now - lastStaleAutoBlockedSweepAt < STALE_AUTO_BLOCKED_SWEEP_INTERVAL_MS) return;
+  lastStaleAutoBlockedSweepAt = now;
 
-  const query: any = {};
-  if (search.trim()) {
-    query.$or = [
-      { ipAddress: { $regex: search.trim(), $options: "i" } },
-      { reason: { $regex: search.trim(), $options: "i" } },
-    ];
-  }
+  setImmediate(async () => {
+    try {
+      const autoBlocked = await BlockedIp.find({ type: "auto" })
+        .select("_id ipAddress reason")
+        .lean();
+      const staleIpIds = autoBlocked
+        .filter(
+          (b) =>
+            isInternalOrWhitelistedIp(b.ipAddress) ||
+            (b.reason &&
+              (b.reason.includes("Missing/Empty User-Agent") ||
+                b.reason.includes("Direct Missing/Empty"))),
+        )
+        .map((b) => b._id);
 
-  const ips = await BlockedIp.find(query)
-    .sort({ blockedAt: -1 })
-    .skip((page - 1) * limit)
-    .limit(limit);
-
-  const total = await BlockedIp.countDocuments(query);
-
-  ApiResponse.sendSuccess(res, 200, "Blocked IPs retrieved", {
-    ips,
-    total,
-    page,
-    limit,
+      if (staleIpIds.length > 0) {
+        await BlockedIp.deleteMany({ _id: { $in: staleIpIds } });
+        await refreshBlockedIpsCache();
+        await CacheService.bumpVersion(CacheKeys.systemBlockedIpsVersion());
+      }
+    } catch {}
   });
+};
+
+const getBlockedIps = asyncHandler(async (req: Request, res: Response) => {
+  const page = Math.max(1, parseInt(req.query.page as string) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 10));
+  const search = ((req.query.search as string) || "").trim();
+
+  // Periodically sweep legacy false auto-blocks in background without delaying GET responses
+  sweepStaleAutoBlockedIpsInBackground();
+
+  const ver = await CacheService.getVersion(CacheKeys.systemBlockedIpsVersion());
+  const cacheKey = CacheKeys.systemBlockedIpsList(ver, { page, limit, search });
+
+  const { value: payload, hit } = await CacheService.getOrSet(
+    cacheKey,
+    async () => {
+      const query: any = {};
+      if (search) {
+        const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        query.$or = [
+          { ipAddress: { $regex: escaped, $options: "i" } },
+          { reason: { $regex: escaped, $options: "i" } },
+        ];
+      }
+
+      const [ips, total] = await Promise.all([
+        BlockedIp.find(query)
+          .sort({ blockedAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .lean(),
+        BlockedIp.countDocuments(query),
+      ]);
+
+      return {
+        ips,
+        total,
+        page,
+        limit,
+      };
+    },
+    {
+      group: "admin_dashboard",
+      ttlSeconds: 45,
+    },
+  );
+
+  res.locals.cacheStatus = hit ? "HIT" : "MISS";
+  ApiResponse.sendSuccess(res, 200, "Blocked IPs retrieved", payload);
 });
 
 const blockIp = asyncHandler(async (req: Request, res: Response) => {
@@ -690,12 +799,13 @@ const blockIp = asyncHandler(async (req: Request, res: Response) => {
     );
   }
 
-  const existing = await BlockedIp.findOne({ ipAddress: ipAddress as string });
+  const existing = await BlockedIp.findOne({ ipAddress: ipAddress as string }).select("_id").lean();
   if (existing) {
     return ApiResponse.sendError(res, 400, "IP is already blocked");
   }
 
   await BlockedIp.create({ ipAddress, reason, type: "manual" });
+  addIpToBlockedCache(ipAddress as string);
   ApiResponse.sendSuccess(res, 201, "IP blocked successfully", null);
 });
 
@@ -766,6 +876,7 @@ const syncIpCache = asyncHandler(async (req: Request, res: Response) => {
 
   // 6. Refresh in-memory blocked IP set immediately
   await refreshBlockedIpsCache();
+  await CacheService.bumpVersion(CacheKeys.systemBlockedIpsVersion());
 
   ApiResponse.sendSuccess(
     res,

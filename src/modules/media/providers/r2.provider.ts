@@ -126,16 +126,28 @@ export const createR2Provider = (
       const written: string[] = [];
 
       try {
-        await putObject(mainKey, processed.main.buffer, processed.mimeType);
-        written.push(mainKey);
-
-        const variants: MediaVariant[] = [];
-        for (const v of processed.variants) {
+        const variantTasks = processed.variants.map((v) => {
           const vKey = buildVariantKey(mainKey, v.variantWidth);
-          await putObject(vKey, v.buffer, processed.mimeType);
-          written.push(vKey);
-          variants.push({ key: vKey, width: v.width, height: v.height, bytes: v.bytes });
-        }
+          return { v, vKey };
+        });
+
+        await Promise.all([
+          putObject(mainKey, processed.main.buffer, processed.mimeType).then(() => {
+            written.push(mainKey);
+          }),
+          ...variantTasks.map(({ v, vKey }) =>
+            putObject(vKey, v.buffer, processed.mimeType).then(() => {
+              written.push(vKey);
+            }),
+          ),
+        ]);
+
+        const variants: MediaVariant[] = variantTasks.map(({ v, vKey }) => ({
+          key: vKey,
+          width: v.width,
+          height: v.height,
+          bytes: v.bytes,
+        }));
 
         const totalBytes = processed.main.bytes + variants.reduce((s, v) => s + v.bytes, 0);
         return {
