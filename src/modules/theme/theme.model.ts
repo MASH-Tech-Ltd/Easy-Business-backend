@@ -72,6 +72,7 @@ export interface ITheme extends Document {
   titleColor?: string;
   fontFamily: string;
   storeTitleFont?: string;
+  storeTitleColor?: string;
   language?: string;
   currencySymbol?: string;
   footer?: IFooterSetting;
@@ -163,6 +164,7 @@ const themeSchema = new Schema<ITheme>(
     titleColor: { type: String, default: '' },
     fontFamily: { type: String, default: 'Inter' },
     storeTitleFont: { type: String, default: 'Inter' },
+    storeTitleColor: { type: String, default: '' },
     language: { type: String, enum: ['en', 'bn'], default: 'en' },
     currencySymbol: { type: String, default: '৳' },
     footer: { type: footerSchema, default: () => ({}) },
