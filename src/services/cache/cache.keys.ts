@@ -96,12 +96,18 @@ export const CacheKeys = {
     `store:tracking:${sanitizeSegment(slugOrDomain.replace(/^www\./, '').toLowerCase().trim())}`,
   storeMySubscription: (storeId: string) =>
     `store:${sanitizeSegment(storeId)}:my-subscription`,
+  storeMyExpiredSubscription: (storeId: string) =>
+    `store:${sanitizeSegment(storeId)}:my-expired-subscription`,
 
   // Dashboards (role & tenant/affiliate isolated)
   merchantDashboardSummary: (merchantStoreId: string, days: number) =>
     `merchant:${sanitizeSegment(merchantStoreId)}:dashboard:summary:days:${days}`,
+  merchantDashboardSummaryStale: (merchantStoreId: string, days: number) =>
+    `merchant:${sanitizeSegment(merchantStoreId)}:dashboard:summary:stale:days:${days}`,
   merchantDashboardStats: (merchantStoreId: string, days: number) =>
     `merchant:${sanitizeSegment(merchantStoreId)}:dashboard:stats:days:${days}`,
+  merchantReferralSummary: (merchantStoreId: string) =>
+    `merchant:${sanitizeSegment(merchantStoreId)}:referral:summary`,
   merchantAnalytics: (merchantStoreId: string, section: string, query: Record<string, unknown>) =>
     `merchant:${sanitizeSegment(merchantStoreId)}:analytics:${sanitizeSegment(section)}:${hashObject(query)}`,
 
@@ -110,6 +116,12 @@ export const CacheKeys = {
     `admin:dashboard:overview:${hashObject(query)}`,
   adminDashboardMerchants: (query: Record<string, unknown>) =>
     `admin:dashboard:merchants:${hashObject(query)}`,
+  adminTenantsVersion: () => `admin:tenants:ver`,
+  adminTenantsList: (ver: number, query: Record<string, unknown>) =>
+    `admin:tenants:v${ver}:${hashObject(query)}`,
+  adminAddonRequestsVersion: () => `admin:addons:requests:ver`,
+  adminAddonRequestsList: (ver: number, query: Record<string, unknown>) =>
+    `admin:addons:requests:v${ver}:${hashObject(query)}`,
   adminAffiliateOverview: () => `admin:affiliates:overview`,
   publicPlatformStats: () => `platform:public-stats`,
 

@@ -18,6 +18,8 @@ import mongoose from "mongoose";
 import axios from "axios";
 import config from "../../config";
 import { CacheInvalidation } from "../../services/cache/cache.invalidation";
+import { CacheService } from "../../services/cache/cache.service";
+import { CacheKeys } from "../../services/cache/cache.keys";
 
 const notifyTenantUpdate = async (tenantId?: string, deletedUserIds: string[] = []) => {
   try {
@@ -125,135 +127,186 @@ const getAllTenants = async (
   query: any,
 ): Promise<{ data: any[]; meta: any }> => {
   const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
-  const { search, sortBy, sortOrder } = query;
+  const { search, sortBy, sortOrder } = query || {};
 
-  const filter: any = {};
-  if (search) {
-    filter.$or = [
-      { name: { $regex: search, $options: "i" } },
-      { domain: { $regex: search, $options: "i" } },
-    ];
-  }
+  const ver = await CacheService.getVersion(CacheKeys.adminTenantsVersion());
+  const cacheKey = CacheKeys.adminTenantsList(ver, {
+    page,
+    limit,
+    search: typeof search === 'string' ? search.trim().toLowerCase() : '',
+    sortBy: sortBy || 'createdAt',
+    sortOrder: sortOrder || 'desc',
+  });
 
-  const sortCondition: any = {};
-  if (sortBy) {
-    sortCondition[sortBy] = sortOrder === "asc" ? 1 : -1;
-  } else {
-    sortCondition["createdAt"] = -1;
-  }
+  const { value } = await CacheService.getOrSet(
+    cacheKey,
+    async () => {
+      const filter: any = {};
+      if (search) {
+        const trimmedSearch = String(search).trim();
+        filter.$or = [
+          { name: { $regex: trimmedSearch, $options: "i" } },
+          { domain: { $regex: trimmedSearch, $options: "i" } },
+          { slug: { $regex: trimmedSearch, $options: "i" } },
+        ];
+      }
 
-  const [data, total] = await Promise.all([
-    Tenant.find(filter)
-      .populate("ownerId")
-      .sort(sortCondition)
-      .skip(skip)
-      .limit(limit)
-      .lean(),
-    Tenant.countDocuments(filter),
-  ]);
+      const sortCondition: any = {};
+      if (sortBy) {
+        sortCondition[sortBy] = sortOrder === "asc" ? 1 : -1;
+      } else {
+        sortCondition["createdAt"] = -1;
+      }
 
-  const tenantIds = data.map((t) => t._id);
-  const ownerIds = data
-    .map((t: any) => (t.ownerId?._id ? t.ownerId._id : t.ownerId))
-    .filter(Boolean);
+      // Do NOT run sequential `.populate("ownerId")` here — batch-load owners once in parallel below!
+      const [data, total] = await Promise.all([
+        Tenant.find(filter)
+          .sort(sortCondition)
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        Tenant.countDocuments(filter),
+      ]);
 
-  const [subscriptions, productCounts, categoryCounts, ownerFcmDocs] = await Promise.all([
-    Subscription.find({
-      tenantId: { $in: tenantIds }
-    }).sort({ createdAt: -1 }).populate('packageId').lean(),
-    Product.aggregate([
-      { $match: { tenantId: { $in: tenantIds } } },
-      { $group: { _id: '$tenantId', count: { $sum: 1 } } }
-    ]),
-    Category.aggregate([
-      { $match: { tenantId: { $in: tenantIds } } },
-      { $group: { _id: '$tenantId', count: { $sum: 1 } } }
-    ]),
-    ownerIds.length > 0
-      ? User.find({ _id: { $in: ownerIds } }).select('_id +fcmTokens lastLoginAt lastLoginIp lastLoginDevice loginDevices').lean()
-      : Promise.resolve([])
-  ]);
+      const tenantIds = data.map((t) => t._id);
+      const ownerIds = Array.from(
+        new Set(
+          data
+            .map((t: any) => (t.ownerId ? String(t.ownerId) : ''))
+            .filter(Boolean)
+        )
+      );
 
-  const fcmCountMap = new Map<string, number>();
-  const ownerLoginMap = new Map<string, { lastLoginAt?: Date; lastLoginIp?: string; lastLoginDevice?: string; loginDevices?: any[] }>();
-  ownerFcmDocs.forEach((u: any) => {
-    const uid = u._id.toString();
-    fcmCountMap.set(uid, Array.isArray(u.fcmTokens) ? u.fcmTokens.length : 0);
-    if (u.lastLoginAt || u.lastLoginDevice || u.lastLoginIp || (Array.isArray(u.loginDevices) && u.loginDevices.length > 0)) {
-      ownerLoginMap.set(uid, {
-        lastLoginAt: u.lastLoginAt,
-        lastLoginIp: u.lastLoginIp,
-        lastLoginDevice: u.lastLoginDevice,
-        loginDevices: Array.isArray(u.loginDevices) ? u.loginDevices : [],
+      const [subscriptions, productCounts, categoryCounts, ownerDocs] = await Promise.all([
+        tenantIds.length > 0
+          ? Subscription.find({ tenantId: { $in: tenantIds } })
+              .select('tenantId packageId status isTrial startDate endDate createdAt')
+              .sort({ createdAt: -1 })
+              .populate('packageId', 'name price billingCycle durationDays features limits')
+              .lean()
+          : Promise.resolve([]),
+        tenantIds.length > 0
+          ? Product.aggregate([
+              { $match: { tenantId: { $in: tenantIds } } },
+              { $group: { _id: '$tenantId', count: { $sum: 1 } } },
+            ])
+          : Promise.resolve([]),
+        tenantIds.length > 0
+          ? Category.aggregate([
+              { $match: { tenantId: { $in: tenantIds } } },
+              { $group: { _id: '$tenantId', count: { $sum: 1 } } },
+            ])
+          : Promise.resolve([]),
+        ownerIds.length > 0
+          ? User.find({ _id: { $in: ownerIds } })
+              .select('_id name email phone role avatar address details createdAt +fcmTokens lastLoginAt lastLoginIp lastLoginDevice loginDevices')
+              .lean()
+          : Promise.resolve([]),
+      ]);
+
+      const ownerMap = new Map<string, any>();
+      const fcmCountMap = new Map<string, number>();
+      const ownerLoginMap = new Map<string, { lastLoginAt?: Date; lastLoginIp?: string; lastLoginDevice?: string; loginDevices?: any[] }>();
+
+      ownerDocs.forEach((u: any) => {
+        const uid = u._id.toString();
+        const { fcmTokens, ...safeOwner } = u;
+        ownerMap.set(uid, safeOwner);
+        fcmCountMap.set(uid, Array.isArray(fcmTokens) ? fcmTokens.length : 0);
+        if (u.lastLoginAt || u.lastLoginDevice || u.lastLoginIp || (Array.isArray(u.loginDevices) && u.loginDevices.length > 0)) {
+          ownerLoginMap.set(uid, {
+            lastLoginAt: u.lastLoginAt,
+            lastLoginIp: u.lastLoginIp,
+            lastLoginDevice: u.lastLoginDevice,
+            loginDevices: Array.isArray(u.loginDevices) ? u.loginDevices : [],
+          });
+        }
       });
-    }
-  });
 
-  const productMap = new Map<string, number>();
-  productCounts.forEach((p) => productMap.set(p._id.toString(), p.count));
+      const subsByTenantMap = new Map<string, any[]>();
+      for (const s of subscriptions) {
+        const key = s.tenantId ? s.tenantId.toString() : '';
+        if (!key) continue;
+        let arr = subsByTenantMap.get(key);
+        if (!arr) {
+          arr = [];
+          subsByTenantMap.set(key, arr);
+        }
+        arr.push(s);
+      }
 
-  const categoryMap = new Map<string, number>();
-  categoryCounts.forEach((c) => categoryMap.set(c._id.toString(), c.count));
+      const productMap = new Map<string, number>();
+      productCounts.forEach((p) => productMap.set(p._id.toString(), p.count));
 
-  const dataWithPackages = data.map((tenant) => {
-    const tIdStr = tenant._id.toString();
-    const tenantSubs = subscriptions.filter((s) => s.tenantId?.toString() === tIdStr);
-    const nowTime = Date.now();
-    // Prioritize currently active cycle (startDate <= now && endDate >= now)
-    const currentSub = tenantSubs.find((s) => {
-      const start = new Date(s.startDate).getTime();
-      const end = new Date(s.endDate).getTime();
-      return s.status === 'active' && start <= nowTime && end >= nowTime;
-    });
-    // Check if there is an upcoming renewal
-    const futureSub = tenantSubs.find((s) => {
-      const start = new Date(s.startDate).getTime();
-      return (s.status === 'active' || s.status === 'pending') && start > nowTime;
-    });
-    const sub = currentSub || tenantSubs.find((s) => s.status === 'active') || tenantSubs[0];
-    const isRenewed = Boolean(currentSub && futureSub);
-    const extendedEndDate = futureSub ? futureSub.endDate : sub?.endDate;
+      const categoryMap = new Map<string, number>();
+      categoryCounts.forEach((c) => categoryMap.set(c._id.toString(), c.count));
 
-    const ownerIdStr = (tenant as any).ownerId?._id
-      ? (tenant as any).ownerId._id.toString()
-      : (tenant as any).ownerId?.toString();
-    const loginInfo = ownerIdStr ? ownerLoginMap.get(ownerIdStr) : undefined;
+      const nowTime = Date.now();
+      const dataWithPackages = data.map((tenant) => {
+        const tIdStr = tenant._id.toString();
+        const tenantSubs = subsByTenantMap.get(tIdStr) || [];
 
-    return {
-      ...tenant,
-      isOnline: tenant.isOnline !== false,
-      isOnlineByAdmin: tenant.isOnlineByAdmin !== false,
-      totalProducts: productMap.get(tIdStr) || 0,
-      totalCategories: categoryMap.get(tIdStr) || 0,
-      fcmTokenCount: ownerIdStr ? (fcmCountMap.get(ownerIdStr) || 0) : 0,
-      maxFcmTokens: 2,
-      lastLoginAt: loginInfo?.lastLoginAt || (tenant as any).ownerId?.lastLoginAt || null,
-      lastLoginIp: loginInfo?.lastLoginIp || (tenant as any).ownerId?.lastLoginIp || null,
-      lastLoginDevice: loginInfo?.lastLoginDevice || (tenant as any).ownerId?.lastLoginDevice || null,
-      loginDevices: loginInfo?.loginDevices || [],
-      package: sub && sub.packageId ? sub.packageId : null,
-      subscription: sub ? {
-        _id: sub._id,
-        status: sub.status,
-        isTrial: sub.isTrial,
-        startDate: sub.startDate,
-        endDate: sub.endDate,
-        isRenewed,
-        extendedEndDate,
-        packageName: (sub.packageId as any)?.name || (sub.isTrial ? 'Free Trial' : 'Custom Plan')
-      } : null
-    };
-  });
+        const currentSub = tenantSubs.find((s) => {
+          const start = new Date(s.startDate).getTime();
+          const end = new Date(s.endDate).getTime();
+          return s.status === 'active' && start <= nowTime && end >= nowTime;
+        });
+        const futureSub = tenantSubs.find((s) => {
+          const start = new Date(s.startDate).getTime();
+          return (s.status === 'active' || s.status === 'pending') && start > nowTime;
+        });
+        const sub = currentSub || tenantSubs.find((s) => s.status === 'active') || tenantSubs[0];
+        const isRenewed = Boolean(currentSub && futureSub);
+        const extendedEndDate = futureSub ? futureSub.endDate : sub?.endDate;
 
-  return {
-    data: dataWithPackages,
-    meta: {
-      page,
-      limit,
-      total,
-      totalPages: Math.ceil(total / limit),
+        const ownerIdStr = (tenant as any).ownerId ? String((tenant as any).ownerId) : '';
+        const populatedOwner = ownerIdStr ? (ownerMap.get(ownerIdStr) || null) : null;
+        const loginInfo = ownerIdStr ? ownerLoginMap.get(ownerIdStr) : undefined;
+
+        return {
+          ...tenant,
+          ownerId: populatedOwner,
+          isOnline: tenant.isOnline !== false,
+          isOnlineByAdmin: tenant.isOnlineByAdmin !== false,
+          totalProducts: productMap.get(tIdStr) || 0,
+          totalCategories: categoryMap.get(tIdStr) || 0,
+          fcmTokenCount: ownerIdStr ? (fcmCountMap.get(ownerIdStr) || 0) : 0,
+          maxFcmTokens: 2,
+          lastLoginAt: loginInfo?.lastLoginAt || populatedOwner?.lastLoginAt || null,
+          lastLoginIp: loginInfo?.lastLoginIp || populatedOwner?.lastLoginIp || null,
+          lastLoginDevice: loginInfo?.lastLoginDevice || populatedOwner?.lastLoginDevice || null,
+          loginDevices: loginInfo?.loginDevices || [],
+          package: sub && sub.packageId ? sub.packageId : null,
+          subscription: sub ? {
+            _id: sub._id,
+            status: sub.status,
+            isTrial: sub.isTrial,
+            startDate: sub.startDate,
+            endDate: sub.endDate,
+            isRenewed,
+            extendedEndDate,
+            packageName: (sub.packageId as any)?.name || (sub.isTrial ? 'Free Trial' : 'Custom Plan'),
+          } : null,
+        };
+      });
+
+      return {
+        data: dataWithPackages,
+        meta: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+      };
     },
-  };
+    {
+      group: 'admin_dashboard',
+      ttlSeconds: 45,
+    }
+  );
+
+  return value;
 };
 
 const getMyStore = async (tenantId: string) => {

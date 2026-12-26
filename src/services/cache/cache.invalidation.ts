@@ -108,6 +108,7 @@ export const CacheInvalidation = {
     if (!storeId) return;
     const keys: string[] = [
       CacheKeys.storeMySubscription(storeId),
+      CacheKeys.storeMyExpiredSubscription(storeId),
       CacheKeys.storeSubscription(storeId),
       CacheKeys.storeStatus(storeId),
     ];
@@ -118,6 +119,8 @@ export const CacheInvalidation = {
     }
     await Promise.all([
       CacheService.delMany(keys),
+      CacheService.bumpVersion(CacheKeys.adminTenantsVersion()),
+      CacheService.bumpVersion(CacheKeys.adminAddonRequestsVersion()),
       scanAndDeletePrefix(`merchant:${storeId.toLowerCase()}:*`, 'merchant_dashboard'),
       CacheService.delMany([
         CacheKeys.adminDashboardSuperStats(),
@@ -131,11 +134,30 @@ export const CacheInvalidation = {
   async invalidateAllSubscriptions(): Promise<void> {
     await Promise.all([
       scanAndDeletePrefix('store:*:my-subscription', 'merchant_dashboard'),
+      scanAndDeletePrefix('store:*:my-expired-subscription', 'merchant_dashboard'),
       scanAndDeletePrefix('store:*:subscription', 'storefront'),
       scanAndDeletePrefix('store:*:status', 'storefront'),
       scanAndDeletePrefix('store:tracking:*', 'storefront'),
       scanAndDeletePrefix('admin:dashboard:*', 'admin_dashboard'),
+      CacheService.bumpVersion(CacheKeys.adminTenantsVersion()),
+      CacheService.bumpVersion(CacheKeys.adminAddonRequestsVersion()),
     ]);
+    recordCacheInvalidation('merchant_dashboard', 1);
+  },
+
+  async invalidateAdminTenants(): Promise<void> {
+    await CacheService.bumpVersion(CacheKeys.adminTenantsVersion());
+    recordCacheInvalidation('admin_dashboard', 1);
+  },
+
+  async invalidateAdminAddonRequests(): Promise<void> {
+    await CacheService.bumpVersion(CacheKeys.adminAddonRequestsVersion());
+    recordCacheInvalidation('admin_dashboard', 1);
+  },
+
+  async invalidateMerchantReferral(storeId: string): Promise<void> {
+    if (!storeId) return;
+    await CacheService.del(CacheKeys.merchantReferralSummary(storeId));
     recordCacheInvalidation('merchant_dashboard', 1);
   },
 
@@ -152,6 +174,8 @@ export const CacheInvalidation = {
     ];
     await Promise.all([
       CacheService.delMany(keys),
+      CacheService.bumpVersion(CacheKeys.adminTenantsVersion()),
+      CacheService.bumpVersion(CacheKeys.adminAddonRequestsVersion()),
       scanAndDeletePrefix('admin:dashboard:*', 'admin_dashboard'),
     ]);
     recordCacheInvalidation('admin_dashboard', keys.length);

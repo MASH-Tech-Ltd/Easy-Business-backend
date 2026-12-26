@@ -273,6 +273,9 @@ const referralWithdrawalSchema = new Schema<IReferralWithdrawal>(
   }
 );
 
+referralUsageSchema.index({ referrerTenantId: 1, createdAt: -1 });
+referralWithdrawalSchema.index({ tenantId: 1, createdAt: -1 });
+
 export const Referral = model<IReferral>('Referral', referralSchema);
 export const ReferralUsage = model<IReferralUsage>('ReferralUsage', referralUsageSchema);
 export const ReferralReward = model<IReferralReward>('ReferralReward', referralRewardSchema);

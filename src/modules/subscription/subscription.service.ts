@@ -14,15 +14,36 @@ import { PlatformCapiService, PlatformTrackingUserContext } from '../analytics/p
 import { ResourceAddonPurchase } from '../resource/resource.model';
 import { CacheService } from '../../services/cache/cache.service';
 import { CacheKeys } from '../../services/cache/cache.keys';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
+let freeCreditAddonsCache: { map: Map<string, any>; expiresAt: number } | null = null;
+const getFreeCreditAddonsMap = async (): Promise<Map<string, any>> => {
+  const now = Date.now();
+  if (freeCreditAddonsCache && freeCreditAddonsCache.expiresAt > now) {
+    return freeCreditAddonsCache.map;
+  }
+  const docs = await Addon.find({
+    slug: { $in: FREE_CREDIT_ADDON_SLUGS },
+    isActive: true,
+  }).lean();
+  const map = new Map<string, any>();
+  for (const doc of docs) {
+    if (doc?.slug) map.set(doc.slug, doc);
+  }
+  freeCreditAddonsCache = { map, expiresAt: now + 5 * 60 * 1000 };
+  return map;
+};
 
 const notifySubscriptionUpdate = async (
   tenantId?: string,
   preloaded?: { ownerId?: any; superAdminIds?: string[] }
 ) => {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+  void CacheInvalidation.invalidateAdminTenants();
   if (tenantId) {
     void CacheService.delMany([
       CacheKeys.storeMySubscription(tenantId),
+      CacheKeys.storeMyExpiredSubscription(tenantId),
       CacheKeys.storeSubscription(tenantId),
       CacheKeys.storeStatus(tenantId),
     ]);
@@ -121,12 +142,13 @@ export const syncSubscriptionAddonCredits = async (subscription: any): Promise<b
   subscription.purchasedAddons = subscription.purchasedAddons || [];
 
   const subStart = subscription.startDate ? new Date(subscription.startDate) : now;
+  const addonMap = await getFreeCreditAddonsMap();
 
   for (const slug of FREE_CREDIT_ADDON_SLUGS) {
     const monthlyAllowance = allowances[slug as keyof typeof allowances] || 0;
     if (monthlyAllowance <= 0) continue;
 
-    const addonDoc = await Addon.findOne({ slug, isActive: true });
+    const addonDoc = addonMap.get(slug);
     if (!addonDoc) continue;
 
     let existing = subscription.purchasedAddons.find(
@@ -227,12 +249,13 @@ const grantFreeTrialAddonCredits = async (subscription: any): Promise<boolean> =
 
   let modified = false;
   subscription.purchasedAddons = subscription.purchasedAddons || [];
+  const addonMap = await getFreeCreditAddonsMap();
 
   for (const slug of FREE_CREDIT_ADDON_SLUGS) {
     const allowance = trialAllowances[slug] || 0;
     if (allowance <= 0) continue;
 
-    const addonDoc = await Addon.findOne({ slug, isActive: true });
+    const addonDoc = addonMap.get(slug);
     if (!addonDoc) continue;
 
     const existing = subscription.purchasedAddons.find(
@@ -374,7 +397,7 @@ const getTenantSubscription = async (tenantId: string): Promise<ISubscription | 
     },
     {
       group: 'merchant_dashboard',
-      ttlSeconds: 60,
+      ttlSeconds: 300,
       shouldCache: (val) => val !== undefined,
     }
   );
@@ -383,35 +406,35 @@ const getTenantSubscription = async (tenantId: string): Promise<ISubscription | 
 
 const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubscription | null> => {
   const now = new Date();
+  const nowTime = now.getTime();
 
-  // Find all active or pending subscriptions, sorted by start date
-  const subs = await Subscription.find({ tenantId, status: { $in: ['active', 'pending'] } })
+  // Single lean query for all active/pending subscriptions of this tenant
+  const subs: any[] = await Subscription.find({ tenantId, status: { $in: ['active', 'pending'] } })
     .populate('packageId')
     .populate('purchasedAddons.addonId')
-    .sort({ startDate: 1 });
+    .sort({ startDate: 1 })
+    .lean();
 
   let validSub: any = null;
   let futureSub: any = null;
   let maxFutureEndDate: any = null;
+  const expiredSubIds: any[] = [];
+  const activatedSubIds: any[] = [];
 
   for (const sub of subs) {
     const start = new Date(sub.startDate).getTime();
     const end = new Date(sub.endDate).getTime();
-    const nowTime = now.getTime();
 
     if (end < nowTime) {
       if (sub.status === 'active') {
-        // Lazy expire active subscriptions that have passed their end date
         sub.status = 'expired';
-        await sub.save();
+        expiredSubIds.push(sub._id);
       }
     } else if (start <= nowTime && end >= nowTime) {
-      // If it's valid now but pending, activate it
       if (sub.status === 'pending') {
         sub.status = 'active';
-        await sub.save();
+        activatedSubIds.push(sub._id);
       }
-      // If we haven't found a valid sub yet, use this one
       if (!validSub) {
         validSub = sub;
       }
@@ -425,68 +448,127 @@ const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubsc
     }
   }
 
-  const targetSub = validSub || futureSub || (await Subscription.findOne(
-    { tenantId, status: { $in: ['active', 'pending'] } },
-    null,
-    { sort: { endDate: -1 } }
-  ).populate('packageId').populate('purchasedAddons.addonId'));
+  // Persist rare lazy status transitions without re-hydrating all docs
+  if (expiredSubIds.length > 0 || activatedSubIds.length > 0) {
+    await Promise.all([
+      expiredSubIds.length > 0
+        ? Subscription.updateMany({ _id: { $in: expiredSubIds } }, { $set: { status: 'expired' } })
+        : Promise.resolve(),
+      activatedSubIds.length > 0
+        ? Subscription.updateMany({ _id: { $in: activatedSubIds } }, { $set: { status: 'active' } })
+        : Promise.resolve(),
+    ]);
+    void CacheInvalidation.invalidateSubscription(String(tenantId));
+  }
+
+  // Fallback to most recent remaining active/pending sub from the already-loaded list
+  const remainingActiveOrPending = subs
+    .filter((s) => s.status === 'active' || s.status === 'pending')
+    .sort((a, b) => new Date(b.endDate).getTime() - new Date(a.endDate).getTime());
+
+  let targetSub: any = validSub || futureSub || remainingActiveOrPending[0] || null;
 
   if (!targetSub) {
     return null;
   }
 
+  // Fast-path check: only hydrate Mongoose doc if addon credits actually need initialization or monthly rollover
   if (targetSub.status === 'active') {
-    try {
-      const modified = await syncSubscriptionAddonCredits(targetSub);
-      if (modified) {
-        await targetSub.populate('purchasedAddons.addonId');
+    const addonMap = await getFreeCreditAddonsMap();
+    const existingAddons: any[] = Array.isArray(targetSub.purchasedAddons) ? targetSub.purchasedAddons : [];
+    let needsCreditSync = false;
+
+    if (targetSub.isTrial) {
+      for (const slug of FREE_CREDIT_ADDON_SLUGS) {
+        const addonDoc = addonMap.get(slug);
+        if (!addonDoc) continue;
+        const found = existingAddons.some(
+          (pa: any) => String(pa.addonId?._id || pa.addonId) === String(addonDoc._id)
+        );
+        if (!found) {
+          needsCreditSync = true;
+          break;
+        }
       }
-    } catch (err) {
-      console.error('Failed to sync addon credits in getTenantSubscription:', err);
+    } else {
+      const allowances = getPackageAddonAllowances(targetSub.packageId);
+      for (const slug of FREE_CREDIT_ADDON_SLUGS) {
+        const monthlyAllowance = allowances[slug as keyof typeof allowances] || 0;
+        if (monthlyAllowance <= 0) continue;
+        const addonDoc = addonMap.get(slug);
+        if (!addonDoc) continue;
+        const existing = existingAddons.find(
+          (pa: any) => String(pa.addonId?._id || pa.addonId) === String(addonDoc._id)
+        );
+        if (
+          !existing ||
+          typeof existing.freeLimit !== 'number' ||
+          (existing.nextResetDate && nowTime >= new Date(existing.nextResetDate).getTime())
+        ) {
+          needsCreditSync = true;
+          break;
+        }
+      }
+    }
+
+    if (needsCreditSync) {
+      try {
+        const hydrated = await Subscription.findById(targetSub._id)
+          .populate('packageId')
+          .populate('purchasedAddons.addonId');
+        if (hydrated) {
+          const modified = await syncSubscriptionAddonCredits(hydrated);
+          if (modified) {
+            await hydrated.populate('purchasedAddons.addonId');
+          }
+          targetSub = hydrated.toObject();
+        }
+      } catch (err) {
+        console.error('Failed to sync addon credits in getTenantSubscription:', err);
+      }
     }
   }
 
   const sanitizeSub = (sub: any) => {
     if (!sub) return sub;
-    const pkgPrice = (sub.packageId as any)?.price || 0;
-    if (sub.discountApplied) {
-      const val = Number(sub.discountApplied.discountValue || 0);
-      const amt = Number(sub.discountApplied.discountAmount || 0);
+    const copy = { ...sub };
+    const pkgPrice = (copy.packageId as any)?.price || 0;
+    if (copy.discountApplied) {
+      const val = Number(copy.discountApplied.discountValue || 0);
+      const amt = Number(copy.discountApplied.discountAmount || 0);
       if (val <= 0 && amt <= 0) {
-        sub.discountApplied = null;
+        copy.discountApplied = null;
       }
     }
-    if ((sub.paidAmount === null || sub.paidAmount === undefined || (sub.paidAmount === 0 && pkgPrice > 0 && !sub.isTrial && !sub.discountApplied)) && pkgPrice > 0) {
-      sub.paidAmount = sub.originalPrice || pkgPrice;
+    if ((copy.paidAmount === null || copy.paidAmount === undefined || (copy.paidAmount === 0 && pkgPrice > 0 && !copy.isTrial && !copy.discountApplied)) && pkgPrice > 0) {
+      copy.paidAmount = copy.originalPrice || pkgPrice;
     }
-    if (sub.originalPrice === null || sub.originalPrice === undefined) {
-      sub.originalPrice = pkgPrice;
+    if (copy.originalPrice === null || copy.originalPrice === undefined) {
+      copy.originalPrice = pkgPrice;
     }
-    return sub;
+    return copy;
   };
 
-  // Ensure targetSub has paidAmount and originalPrice
   if (targetSub.paidAmount === undefined || targetSub.paidAmount === null) {
     const pkgPrice = (targetSub.packageId as any)?.price || 0;
     targetSub.paidAmount = pkgPrice;
     targetSub.originalPrice = pkgPrice;
-    try {
-      await targetSub.save();
-    } catch (_) {}
+    void Subscription.updateOne(
+      { _id: targetSub._id },
+      { $set: { paidAmount: pkgPrice, originalPrice: pkgPrice } }
+    ).catch(() => undefined);
   }
 
-  const cleanTarget: any = sanitizeSub(targetSub.toObject ? targetSub.toObject() : targetSub);
+  const cleanTarget: any = sanitizeSub(targetSub);
 
-  // If there is an upcoming renewal / future subscription queued
   const queuedSub = (validSub && futureSub && futureSub._id.toString() !== validSub._id.toString())
-    ? sanitizeSub(futureSub.toObject ? futureSub.toObject() : futureSub)
+    ? sanitizeSub(futureSub)
     : null;
 
-  // If there is NO currently running subscription (validSub is null), but a future subscription is scheduled:
   if (!validSub && futureSub) {
     cleanTarget.isUpcomingOnly = true;
     cleanTarget.status = 'upcoming';
-    cleanTarget.daysUntilStart = Math.max(1, Math.ceil((new Date(futureSub.startDate).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+    cleanTarget.daysUntilStart = Math.max(1, Math.ceil((new Date(futureSub.startDate).getTime() - nowTime) / (1000 * 60 * 60 * 24)));
     cleanTarget.upcomingStartDate = futureSub.startDate;
     cleanTarget.upcomingEndDate = futureSub.endDate;
     cleanTarget.isRenewed = false;
@@ -503,11 +585,11 @@ const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubsc
     cleanTarget.extendedEndDate = cleanTarget.endDate;
   }
 
-  // Check if there is any pending subscription request for this tenant
-  const pendingSub = await Subscription.findOne({ tenantId, status: 'pending' }).populate('packageId');
+  // Derive pending subscription directly from already-loaded `subs` (eliminates extra DB query)
+  const pendingSub = subs.find((s) => s.status === 'pending') || null;
   if (pendingSub && (!validSub || pendingSub._id.toString() !== validSub._id.toString())) {
     cleanTarget.hasPendingRequest = true;
-    cleanTarget.pendingSubscription = sanitizeSub(pendingSub.toObject ? pendingSub.toObject() : pendingSub);
+    cleanTarget.pendingSubscription = sanitizeSub(pendingSub);
   } else {
     cleanTarget.hasPendingRequest = false;
   }
@@ -1230,177 +1312,259 @@ const getAllAddonRequests = async (query: any): Promise<{ data: any[]; meta: any
   const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
   const { search, status, sortBy } = query || {};
 
-  const [subscriptions, resourcePurchases, payments] = await Promise.all([
-    Subscription.find({
-      'purchasedAddons': { $exists: true, $not: { $size: 0 } }
-    })
-      .populate('tenantId', 'name domain slug customDomain domainStatus isPlatformDemo')
-      .populate('purchasedAddons.addonId', '-createdAt -updatedAt -__v')
-      .lean(),
-    ResourceAddonPurchase.find()
-      .populate('tenantId', 'name domain slug customDomain domainStatus isPlatformDemo')
-      .lean(),
-    PlatformPaymentSubmission.find({ purpose: 'addon' }).sort({ createdAt: -1 }).lean(),
-  ]);
-    
-  let allAddons: any[] = [];
-  
-  subscriptions.forEach(sub => {
-    sub.purchasedAddons?.forEach((addon: any) => {
-      let requestedAt = addon.requestedAt;
-      if (!requestedAt && addon._id) {
-        const idStr = addon._id.toString();
-        if (idStr.length === 24) {
-          const ts = parseInt(idStr.substring(0, 8), 16) * 1000;
-          if (!isNaN(ts) && ts > 0) {
-            requestedAt = new Date(ts);
+  const ver = await CacheService.getVersion(CacheKeys.adminAddonRequestsVersion());
+  const cacheKey = CacheKeys.adminAddonRequestsList(ver, {
+    page,
+    limit,
+    search: typeof search === 'string' ? search.trim().toLowerCase() : '',
+    status: status || 'all',
+    sortBy: sortBy || 'newest',
+  });
+
+  const { value } = await CacheService.getOrSet(
+    cacheKey,
+    async () => {
+      // Single parallel wave of lean projected queries (avoids duplicate/sequential Mongoose populates)
+      const [subscriptions, resourcePurchases, payments, addonsCatalog] = await Promise.all([
+        Subscription.find({ 'purchasedAddons.0': { $exists: true } })
+          .select('tenantId purchasedAddons createdAt updatedAt')
+          .lean(),
+        ResourceAddonPurchase.find()
+          .select('tenantId addonId category quantity quantityBytes totalPrice status snapshot paymentSubmissionId expiresAt createdAt')
+          .lean(),
+        PlatformPaymentSubmission.find({ purpose: 'addon' })
+          .select('tenantId purposeTitle transactionId provider senderNumber amount status resourceAddonPurchaseId createdAt')
+          .sort({ createdAt: -1 })
+          .lean(),
+        Addon.find().select('-createdAt -updatedAt -__v').lean(),
+      ]);
+
+      // Collect unique tenantIds across both subscription addons and resource addons in one batch lookup
+      const tenantIdSet = new Set<string>();
+      for (const s of subscriptions) {
+        if (s.tenantId) tenantIdSet.add(String(s.tenantId));
+      }
+      for (const rp of resourcePurchases) {
+        if (rp.tenantId) tenantIdSet.add(String(rp.tenantId));
+      }
+
+      const tenants = tenantIdSet.size > 0
+        ? await Tenant.find({ _id: { $in: Array.from(tenantIdSet) } })
+            .select('name domain slug customDomain domainStatus isPlatformDemo')
+            .lean()
+        : [];
+
+      const tenantMap = new Map<string, any>();
+      for (const t of tenants) {
+        tenantMap.set(String(t._id), t);
+      }
+
+      const addonCatalogMap = new Map<string, any>();
+      for (const a of addonsCatalog) {
+        addonCatalogMap.set(String(a._id), a);
+      }
+
+      // Pre-index payments for O(1) lookup instead of O(N * P) linear scans
+      const paymentById = new Map<string, any>();
+      const paymentByResourcePurchaseId = new Map<string, any>();
+      const paymentsByTenantId = new Map<string, any[]>();
+
+      for (const p of payments) {
+        if (p._id) paymentById.set(String(p._id), p);
+        if ((p as any).resourceAddonPurchaseId) {
+          const rpId = String((p as any).resourceAddonPurchaseId);
+          if (!paymentByResourcePurchaseId.has(rpId)) {
+            paymentByResourcePurchaseId.set(rpId, p);
           }
         }
-      }
-      if (!requestedAt) {
-        requestedAt = sub.updatedAt || sub.createdAt || new Date();
-      }
-
-      let addonDetails = addon.addonId;
-      if (addonDetails && typeof addonDetails === 'object') {
-        const { createdAt, updatedAt, __v, ...cleanDetails } = addonDetails;
-        addonDetails = cleanDetails;
-      }
-
-      const tenantObj: any = sub.tenantId;
-      const tenantIdStr = tenantObj?._id?.toString() || tenantObj?.toString() || '';
-      const addonName = addonDetails?.name || '';
-      const matchingPayment = payments.find(p => 
-        p.tenantId?.toString() === tenantIdStr &&
-        addonName &&
-        (p.purposeTitle?.trim().toLowerCase().includes(addonName.trim().toLowerCase()) ||
-         addonName.trim().toLowerCase().includes(p.purposeTitle?.trim().toLowerCase()))
-      );
-
-      allAddons.push({
-        subscriptionId: sub._id,
-        tenant: sub.tenantId,
-        addonId: addon._id,
-        addonDetails,
-        limit:
-          addonDetails?.slug === 'ai_product_autofill'
-            ? Math.max(addon.limit || 0, addonDetails?.defaultLimit || 0)
-            : addon.limit || 0,
-        used: addon.used || 0,
-        status: addon.status || (addon.isActive ? 'active' : 'pending'),
-        requestedAt,
-        paymentStatus: matchingPayment?.status || 'none',
-        paymentInfo: matchingPayment ? {
-          _id: matchingPayment._id,
-          transactionId: matchingPayment.transactionId,
-          provider: matchingPayment.provider,
-          senderNumber: matchingPayment.senderNumber,
-          amount: matchingPayment.amount,
-          status: matchingPayment.status,
-          createdAt: matchingPayment.createdAt
-        } : null,
-      });
-    });
-  });
-
-  // Include Resource & Bandwidth add-on purchases
-  resourcePurchases.forEach((rp: any) => {
-    const paymentSub =
-      payments.find((p: any) => p._id?.toString() === rp.paymentSubmissionId?.toString()) ||
-      payments.find((p: any) => p.resourceAddonPurchaseId?.toString() === rp._id?.toString()) ||
-      null;
-
-    const totalBytes = Number(rp.quantityBytes || 0) * Math.max(1, Number(rp.quantity || 1));
-    const limitMb = totalBytes > 0 ? Math.round((totalBytes / (1024 * 1024)) * 100) / 100 : 0;
-    const mappedStatus = rp.status === 'refunded' ? 'terminated' : rp.status;
-
-    allAddons.push({
-      isResourceAddon: true,
-      resourcePurchaseId: rp._id,
-      resourceCategory: rp.category,
-      subscriptionId: rp._id,
-      tenant: rp.tenantId,
-      addonId: rp._id,
-      addonDetails: {
-        _id: rp.addonId,
-        name: `${rp.snapshot?.name || 'Resource Add-on'}${Number(rp.quantity || 1) > 1 ? ` x${rp.quantity}` : ''}`,
-        price: rp.totalPrice || 0,
-        category: rp.category,
-        billingCycle: rp.snapshot?.durationType || 'monthly',
-      },
-      limit: limitMb,
-      limitUnit: 'MB',
-      totalBytes,
-      used: 0,
-      status: mappedStatus,
-      requestedAt: rp.createdAt || new Date(),
-      expiresAt: rp.expiresAt || null,
-      paymentStatus: paymentSub?.status || 'none',
-      paymentInfo: paymentSub
-        ? {
-            _id: paymentSub._id,
-            transactionId: paymentSub.transactionId,
-            provider: paymentSub.provider,
-            senderNumber: paymentSub.senderNumber,
-            amount: paymentSub.amount,
-            status: paymentSub.status,
-            createdAt: paymentSub.createdAt,
+        if (p.tenantId) {
+          const tKey = String(p.tenantId);
+          let list = paymentsByTenantId.get(tKey);
+          if (!list) {
+            list = [];
+            paymentsByTenantId.set(tKey, list);
           }
-        : null,
-    });
-  });
+          list.push(p);
+        }
+      }
 
-  const stats = {
-    totalActive: allAddons.filter(a => a.status === 'active').length,
-    totalPending: allAddons.filter(a => a.status === 'pending').length,
-    totalInactive: allAddons.filter(a => a.status === 'inactive').length,
-    totalTerminated: allAddons.filter(a => a.status === 'terminated').length,
-    totalRejected: allAddons.filter(a => a.status === 'rejected').length,
-    totalRevenue: allAddons
-      .filter(a => !a.tenant?.isPlatformDemo && a.status !== 'pending' && a.status !== 'rejected')
-      .reduce((sum, a) => sum + (a.addonDetails?.price || 0), 0)
-  };
+      let allAddons: any[] = [];
 
-  if (status && status !== 'all') {
-    allAddons = allAddons.filter(a => a.status === status);
-  }
+      for (const sub of subscriptions) {
+        const tenantIdStr = sub.tenantId ? String(sub.tenantId) : '';
+        const tenantObj = tenantMap.get(tenantIdStr) || null;
+        const tenantPayments = paymentsByTenantId.get(tenantIdStr) || [];
 
-  if (search) {
-    const searchLower = search.toLowerCase();
-    allAddons = allAddons.filter(a => 
-      a.tenant?.name?.toLowerCase().includes(searchLower) ||
-      a.tenant?.domain?.toLowerCase().includes(searchLower)
-    );
-  }
+        sub.purchasedAddons?.forEach((addon: any) => {
+          let requestedAt = addon.requestedAt;
+          if (!requestedAt && addon._id) {
+            const idStr = addon._id.toString();
+            if (idStr.length === 24) {
+              const ts = parseInt(idStr.substring(0, 8), 16) * 1000;
+              if (!isNaN(ts) && ts > 0) {
+                requestedAt = new Date(ts);
+              }
+            }
+          }
+          if (!requestedAt) {
+            requestedAt = (sub as any).updatedAt || (sub as any).createdAt || new Date();
+          }
 
-  const getTimestamp = (val: any): number => {
-    if (!val) return 0;
-    const time = new Date(val).getTime();
-    return isNaN(time) ? 0 : time;
-  };
+          const rawAddonId = addon.addonId?._id ? String(addon.addonId._id) : addon.addonId ? String(addon.addonId) : '';
+          const addonDetails = addonCatalogMap.get(rawAddonId) || null;
+          const addonNameLower = (addonDetails?.name || '').trim().toLowerCase();
 
-  allAddons.sort((a, b) => {
-    const timeA = getTimestamp(a.requestedAt);
-    const timeB = getTimestamp(b.requestedAt);
-    if (sortBy === 'oldest') {
-      return timeA - timeB;
-    }
-    return timeB - timeA; // Default: newest first
-  });
+          const matchingPayment = addonNameLower
+            ? tenantPayments.find((p) => {
+                const pTitle = (p.purposeTitle || '').trim().toLowerCase();
+                return pTitle && (pTitle.includes(addonNameLower) || addonNameLower.includes(pTitle));
+              })
+            : undefined;
 
-  const total = allAddons.length;
-  const paginatedData = allAddons.slice(skip, skip + limit);
+          allAddons.push({
+            subscriptionId: sub._id,
+            tenant: tenantObj,
+            addonId: addon._id,
+            addonDetails,
+            limit:
+              addonDetails?.slug === 'ai_product_autofill'
+                ? Math.max(addon.limit || 0, addonDetails?.defaultLimit || 0)
+                : addon.limit || 0,
+            used: addon.used || 0,
+            status: addon.status || (addon.isActive ? 'active' : 'pending'),
+            requestedAt,
+            paymentStatus: matchingPayment?.status || 'none',
+            paymentInfo: matchingPayment ? {
+              _id: matchingPayment._id,
+              transactionId: matchingPayment.transactionId,
+              provider: matchingPayment.provider,
+              senderNumber: matchingPayment.senderNumber,
+              amount: matchingPayment.amount,
+              status: matchingPayment.status,
+              createdAt: matchingPayment.createdAt
+            } : null,
+          });
+        });
+      }
 
-  return {
-    data: paginatedData,
-    meta: {
-      page,
-      limit,
-      total,
-      totalPages: Math.ceil(total / limit),
+      // Include Resource & Bandwidth add-on purchases
+      for (const rp of resourcePurchases as any[]) {
+        const rpIdStr = String(rp._id);
+        const paymentSub =
+          (rp.paymentSubmissionId ? paymentById.get(String(rp.paymentSubmissionId)) : null) ||
+          paymentByResourcePurchaseId.get(rpIdStr) ||
+          null;
+
+        const totalBytes = Number(rp.quantityBytes || 0) * Math.max(1, Number(rp.quantity || 1));
+        const limitMb = totalBytes > 0 ? Math.round((totalBytes / (1024 * 1024)) * 100) / 100 : 0;
+        const mappedStatus = rp.status === 'refunded' ? 'terminated' : rp.status;
+        const tenantObj = rp.tenantId ? (tenantMap.get(String(rp.tenantId)) || null) : null;
+
+        allAddons.push({
+          isResourceAddon: true,
+          resourcePurchaseId: rp._id,
+          resourceCategory: rp.category,
+          subscriptionId: rp._id,
+          tenant: tenantObj,
+          addonId: rp._id,
+          addonDetails: {
+            _id: rp.addonId,
+            name: `${rp.snapshot?.name || 'Resource Add-on'}${Number(rp.quantity || 1) > 1 ? ` x${rp.quantity}` : ''}`,
+            price: rp.totalPrice || 0,
+            category: rp.category,
+            billingCycle: rp.snapshot?.durationType || 'monthly',
+          },
+          limit: limitMb,
+          limitUnit: 'MB',
+          totalBytes,
+          used: 0,
+          status: mappedStatus,
+          requestedAt: rp.createdAt || new Date(),
+          expiresAt: rp.expiresAt || null,
+          paymentStatus: paymentSub?.status || 'none',
+          paymentInfo: paymentSub
+            ? {
+                _id: paymentSub._id,
+                transactionId: paymentSub.transactionId,
+                provider: paymentSub.provider,
+                senderNumber: paymentSub.senderNumber,
+                amount: paymentSub.amount,
+                status: paymentSub.status,
+                createdAt: paymentSub.createdAt,
+              }
+            : null,
+        });
+      }
+
+      const stats = {
+        totalActive: 0,
+        totalPending: 0,
+        totalInactive: 0,
+        totalTerminated: 0,
+        totalRejected: 0,
+        totalRevenue: 0,
+      };
+
+      for (const a of allAddons) {
+        if (a.status === 'active') stats.totalActive++;
+        else if (a.status === 'pending') stats.totalPending++;
+        else if (a.status === 'inactive') stats.totalInactive++;
+        else if (a.status === 'terminated') stats.totalTerminated++;
+        else if (a.status === 'rejected') stats.totalRejected++;
+
+        if (!a.tenant?.isPlatformDemo && a.status !== 'pending' && a.status !== 'rejected') {
+          stats.totalRevenue += a.addonDetails?.price || 0;
+        }
+      }
+
+      if (status && status !== 'all') {
+        allAddons = allAddons.filter(a => a.status === status);
+      }
+
+      if (search) {
+        const searchLower = String(search).toLowerCase();
+        allAddons = allAddons.filter(a =>
+          a.tenant?.name?.toLowerCase().includes(searchLower) ||
+          a.tenant?.domain?.toLowerCase().includes(searchLower)
+        );
+      }
+
+      const getTimestamp = (val: any): number => {
+        if (!val) return 0;
+        const time = new Date(val).getTime();
+        return isNaN(time) ? 0 : time;
+      };
+
+      allAddons.sort((a, b) => {
+        const timeA = getTimestamp(a.requestedAt);
+        const timeB = getTimestamp(b.requestedAt);
+        if (sortBy === 'oldest') {
+          return timeA - timeB;
+        }
+        return timeB - timeA;
+      });
+
+      const total = allAddons.length;
+      const paginatedData = allAddons.slice(skip, skip + limit);
+
+      return {
+        data: paginatedData,
+        meta: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+        stats,
+      };
     },
-    stats
-  };
+    {
+      group: 'admin_dashboard',
+      ttlSeconds: 45,
+    }
+  );
+
+  return value;
 };
 
 const approveAddonRequest = async (subscriptionId: string, addonId: string) => {

@@ -9,6 +9,8 @@ import { subscriptionExpiryReminderTemplate } from '../../templates/subscription
 import { notificationService } from '../notification/notification.service';
 import config from '../../config';
 import { getClientIp } from '../../utils/ipHelper';
+import { CacheService } from '../../services/cache/cache.service';
+import { CacheKeys } from '../../services/cache/cache.keys';
 
 const assignPackage = asyncHandler(async (req: Request, res: Response) => {
   const result = await SubscriptionService.assignPackage(req.body);
@@ -35,19 +37,29 @@ const getMySubscription = asyncHandler(async (req: Request, res: Response) => {
 
   const result = await SubscriptionService.getTenantSubscription(tenantId);
 
-  if (!result && includeExpired) {
-    // No active sub — return the last expired/cancelled one for display purposes
-    const lastSub = await (await import('./subscription.model')).Subscription.findOne(
-      { tenantId, status: { $in: ['expired', 'cancelled'] } },
-      null,
-      { sort: { endDate: -1 } }
-    ).populate('packageId');
+  if (!result && includeExpired && tenantId) {
+    const expiredCacheKey = CacheKeys.storeMyExpiredSubscription(String(tenantId));
+    const { value: lastSub } = await CacheService.getOrSet(
+      expiredCacheKey,
+      async () => {
+        const doc = await Subscription.findOne(
+          { tenantId, status: { $in: ['expired', 'cancelled'] } },
+          null,
+          { sort: { endDate: -1 } }
+        )
+          .populate('packageId')
+          .lean();
+        return doc ? { ...doc, status: 'expired' } : null;
+      },
+      {
+        group: 'merchant_dashboard',
+        ttlSeconds: 120,
+        shouldCache: (val) => val !== undefined,
+      }
+    );
 
     if (lastSub) {
-      return ApiResponse.sendSuccess(res, 200, 'My subscription retrieved successfully', {
-        ...lastSub.toObject(),
-        status: 'expired', // normalise to expired regardless of cancelled
-      });
+      return ApiResponse.sendSuccess(res, 200, 'My subscription retrieved successfully', lastSub);
     }
   }
 

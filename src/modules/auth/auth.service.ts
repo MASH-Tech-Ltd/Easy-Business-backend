@@ -28,6 +28,7 @@ import { notificationService } from '../notification/notification.service';
 import { GlobalSetting } from '../system/globalSetting.model';
 import { AffiliateReferralService } from '../affiliate/services/referral.service';
 import { PlatformCapiService, PlatformTrackingUserContext } from '../analytics/platformCapi.service';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 const assertMerchantNotBanned = async (user: any) => {
   if (user.role === 'tenant_admin') {
@@ -393,6 +394,11 @@ const register = async (
 
     await session.commitTransaction();
     session.endSession();
+
+    void CacheInvalidation.invalidateAdminTenants();
+    if (referralDoc?.referrerTenantId) {
+      void CacheInvalidation.invalidateMerchantReferral(String(referralDoc.referrerTenantId));
+    }
 
     const registrationEventId = `reg_${user._id.toString()}`;
     const startTrialEventId = freeSubscription ? `trial_${freeSubscription._id.toString()}` : null;

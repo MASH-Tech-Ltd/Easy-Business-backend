@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { IPlatformPaymentSubmission, IPlatformPaymentSettings } from './billing.interface';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 const platformPaymentSubmissionSchema = new Schema<IPlatformPaymentSubmission>(
   {
@@ -19,6 +20,16 @@ const platformPaymentSubmissionSchema = new Schema<IPlatformPaymentSubmission>(
   },
   { timestamps: true }
 );
+
+platformPaymentSubmissionSchema.index({ purpose: 1, createdAt: -1 });
+platformPaymentSubmissionSchema.index({ tenantId: 1, purpose: 1, createdAt: -1 });
+
+platformPaymentSubmissionSchema.post('save', function () {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+});
+platformPaymentSubmissionSchema.post('findOneAndUpdate', function () {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+});
 
 export const PlatformPaymentSubmission = model<IPlatformPaymentSubmission>(
   'PlatformPaymentSubmission',

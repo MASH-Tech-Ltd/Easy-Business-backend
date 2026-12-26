@@ -276,257 +276,310 @@ const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
   ApiResponse.sendSuccess(res, 200, "Dashboard stats retrieved", responsePayload);
 });
 
+const refreshingSummaryKeys = new Set<string>();
+
+const computeDashboardSummary = async (tenantId: string, days: number) => {
+  const startDate = new Date();
+  startDate.setDate(startDate.getDate() - days);
+  const tenantObjId = new mongoose.Types.ObjectId(tenantId);
+
+  // Run all independent indexed queries in parallel
+  const [
+    storeInfo,
+    themeInfo,
+    totalOrders,
+    totalCustomers,
+    revenueResult,
+    recentOrders,
+    subscription,
+    productStatusAgg,
+    topProducts,
+    categoryStatusAgg,
+    totalVisits,
+  ] = await Promise.all([
+    Tenant.findById(tenantId)
+      .select("name slug logo customDomain contactPhone contactEmail settings showDemoSeed")
+      .lean(),
+    Theme.findOne({ tenantId })
+      .select("themeId primaryColor banner footer shippingZones defaultShippingCost")
+      .lean(),
+    Order.countDocuments({ tenantId: tenantObjId, createdAt: { $gte: startDate } }),
+    Customer.countDocuments({ tenantId: tenantObjId }),
+    // Exact lowercase enum match uses compound index { tenantId: 1, status: 1, createdAt: -1 }
+    Order.aggregate([
+      {
+        $match: {
+          tenantId: tenantObjId,
+          status: "delivered",
+          createdAt: { $gte: startDate },
+        },
+      },
+      { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
+    ]),
+    Order.find({ tenantId: tenantObjId })
+      .select("orderId customerName customerPhone totalPrice status paymentStatus orderSource createdAt items.title items.quantity")
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean(),
+    SubscriptionService.getTenantSubscription(String(tenantId)),
+    Product.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]),
+    Product.find({ tenantId: tenantObjId })
+      .sort({ salesCount: -1 })
+      .limit(4)
+      .select("title name slug salesCount discountedPrice originalPrice price images stock status")
+      .lean(),
+    Category.aggregate([
+      { $match: { tenantId: tenantObjId } },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]),
+    StoreVisit.countDocuments({ tenantId: tenantObjId, createdAt: { $gte: startDate } }),
+  ]);
+
+  const totalRevenue =
+    revenueResult.length > 0 ? revenueResult[0].totalRevenue : 0;
+
+  let conversionRate = 0;
+  if (totalVisits > 0) {
+    conversionRate = parseFloat(
+      ((totalOrders / totalVisits) * 100).toFixed(2),
+    );
+    if (conversionRate > 100) conversionRate = 100;
+  }
+
+  // Calculate product & category stats from index-covered group counts
+  let totalProds = 0;
+  let draftProds = 0;
+  for (const row of productStatusAgg) {
+    const cnt = Number(row.count) || 0;
+    totalProds += cnt;
+    if (row._id === "DRAFT") draftProds += cnt;
+  }
+
+  let totalCats = 0;
+  let inactiveCats = 0;
+  for (const row of categoryStatusAgg) {
+    const cnt = Number(row.count) || 0;
+    totalCats += cnt;
+    if (row._id === "INACTIVE") inactiveCats += cnt;
+  }
+
+  const categoryStats = {
+    total: totalCats,
+    active: totalCats - inactiveCats,
+    inactive: inactiveCats,
+  };
+
+  const productStats = {
+    total: totalProds,
+    active: totalProds - draftProds,
+    inactive: draftProds,
+  };
+
+  // Calculate Store Setup & Visual Polish Score
+  const hasLogo = Boolean(storeInfo?.logo);
+  const hasProducts = (totalProds - draftProds) >= 1;
+  const hasBanner = Boolean(
+    (themeInfo?.banner?.images && themeInfo.banner.images.length > 0) ||
+    themeInfo?.banner?.image?.secure_url
+  );
+  const hasCategories = totalCats >= 1;
+  const hasShipping = Boolean(
+    (themeInfo?.shippingZones && themeInfo.shippingZones.length > 0) ||
+    (typeof themeInfo?.defaultShippingCost === "number" && themeInfo.defaultShippingCost > 0)
+  );
+  const hasPolicies = Boolean(
+    themeInfo?.footer?.policies?.returnPolicy ||
+    themeInfo?.footer?.policies?.termsAndConditions
+  );
+  const hasContact = Boolean(
+    storeInfo?.contactPhone ||
+    themeInfo?.footer?.contactInfo?.phone ||
+    storeInfo?.contactEmail
+  );
+  const hasCustomDomain = Boolean(storeInfo?.customDomain);
+
+  const setupSteps = [
+    {
+      id: "logo",
+      title: "Store Brand Logo",
+      titleBn: "স্টোরের লোগো আপলোড",
+      description: "Add a crisp, high-resolution logo to build brand trust and look professional.",
+      category: "appearance",
+      completed: hasLogo,
+      isOptional: false,
+      link: "/dashboard/profile#store-logo-section",
+      weight: 15,
+    },
+    {
+      id: "banner",
+      title: "Hero Banner & Aesthetic Theme",
+      titleBn: "হিরো ব্যানার ও সুন্দর ডিজাইন",
+      description: "Upload eye-catching storefront banners and set your theme primary color.",
+      category: "appearance",
+      completed: hasBanner,
+      isOptional: false,
+      link: "/dashboard/themes?tab=banner",
+      weight: 20,
+    },
+    {
+      id: "products",
+      title: "Products in Catalog",
+      titleBn: "ক্যাটালগে সক্রিয় পণ্য যোগ",
+      description: "Add active products with rich photos, detailed descriptions, and prices.",
+      category: "catalog",
+      completed: hasProducts,
+      isOptional: false,
+      link: "/dashboard/products",
+      weight: 20,
+    },
+    {
+      id: "categories",
+      title: "Product Categories",
+      titleBn: "ক্যাটাগরি সাজানো",
+      description: "Organize items into clear collections so shoppers can browse easily.",
+      category: "catalog",
+      completed: hasCategories,
+      isOptional: false,
+      link: "/dashboard/categories",
+      weight: 15,
+    },
+    {
+      id: "shipping",
+      title: "Delivery Charges & Shipping Zones",
+      titleBn: "ডেলিভারি চার্জ নির্ধারণ",
+      description: "Specify delivery costs for inside and outside your main delivery city.",
+      category: "operations",
+      completed: hasShipping,
+      isOptional: false,
+      link: "/dashboard/themes?tab=shipping",
+      weight: 10,
+    },
+    {
+      id: "contact",
+      title: "Customer Hotline & Contact Info",
+      titleBn: "হটলাইন ও যোগাযোগ তথ্য",
+      description: "Add official phone number and address so customers can reach you.",
+      category: "trust",
+      completed: hasContact,
+      isOptional: false,
+      link: "/dashboard/profile#customer-support-section",
+      weight: 10,
+    },
+    {
+      id: "policies",
+      title: "Return & Exchange Policy",
+      titleBn: "রিটার্ন ও এক্সচেঞ্জ পলিসি",
+      description: "Give buyers confidence by explaining how returns and refunds work.",
+      category: "trust",
+      completed: hasPolicies,
+      isOptional: false,
+      link: "/dashboard/themes?tab=footer&policy=returnPolicy",
+      weight: 10,
+    },
+    {
+      id: "domain",
+      title: "Custom Domain Connection",
+      titleBn: "নিজস্ব কাস্টম ডোমেইন (ঐচ্ছিক)",
+      description: "Connect your custom .com or .tech domain to enhance credibility (Optional).",
+      category: "branding",
+      completed: hasCustomDomain,
+      isOptional: true,
+      link: "/dashboard/domain",
+      weight: 0,
+    },
+  ];
+
+  const requiredSteps = setupSteps.filter((s) => !s.isOptional);
+  const completedRequiredWeight = requiredSteps.reduce(
+    (acc, s) => acc + (s.completed ? s.weight : 0),
+    0
+  );
+  const storeSetupScore = Math.min(100, Math.round(completedRequiredWeight));
+  const completedStepsCount = setupSteps.filter((s) => s.completed).length;
+
+  const storeSetup = {
+    score: storeSetupScore,
+    completedCount: completedStepsCount,
+    totalCount: setupSteps.length,
+    requiredCompletedCount: requiredSteps.filter((s) => s.completed).length,
+    requiredTotalCount: requiredSteps.length,
+    steps: setupSteps,
+  };
+
+  return {
+    store: storeInfo,
+    stats: {
+      totalRevenue,
+      totalOrders,
+      totalCustomers,
+      conversionRate,
+      totalVisits,
+    },
+    recentOrders,
+    subscription,
+    productStats,
+    topProducts,
+    categoryStats,
+    storeSetup,
+  };
+};
+
 const getDashboardSummary = asyncHandler(
   async (req: Request, res: Response) => {
-    const tenantId = (req as any).user.tenantId;
+    const tenantId = String((req as any).user.tenantId);
     const days = parseInt(req.query.days as string) || 7;
-    const cacheKey = CacheKeys.merchantDashboardSummary(String(tenantId), days);
+    const freshKey = CacheKeys.merchantDashboardSummary(tenantId, days);
+    const staleKey = CacheKeys.merchantDashboardSummaryStale(tenantId, days);
 
-    const { value: summary, hit } = await CacheService.getOrSet(
-      cacheKey,
+    const freshCached = await CacheService.get<any>(freshKey, { group: "merchant_dashboard" });
+    if (freshCached) {
+      res.locals.cacheStatus = "HIT";
+      return ApiResponse.sendSuccess(res, 200, "Dashboard summary retrieved", freshCached);
+    }
+
+    // Stale-While-Revalidate: serve recent snapshot (< 5 min old) immediately and refresh asynchronously
+    const staleCached = await CacheService.get<any>(staleKey, { group: "merchant_dashboard" });
+    if (staleCached) {
+      res.locals.cacheStatus = "STALE";
+      ApiResponse.sendSuccess(res, 200, "Dashboard summary retrieved", staleCached);
+
+      if (!refreshingSummaryKeys.has(freshKey)) {
+        refreshingSummaryKeys.add(freshKey);
+        setImmediate(async () => {
+          try {
+            const refreshed = await computeDashboardSummary(tenantId, days);
+            await Promise.all([
+              CacheService.set(freshKey, refreshed, {
+                group: "merchant_dashboard",
+                ttlSeconds: CACHE_TTL.DASHBOARD,
+              }),
+              CacheService.set(staleKey, refreshed, {
+                group: "merchant_dashboard",
+                ttlSeconds: 300,
+              }),
+            ]);
+          } catch (err) {
+            console.error("Background dashboard summary refresh failed:", err);
+          } finally {
+            refreshingSummaryKeys.delete(freshKey);
+          }
+        });
+      }
+      return;
+    }
+
+    const { value: summary } = await CacheService.getOrSet(
+      freshKey,
       async () => {
-        const startDate = new Date();
-        startDate.setDate(startDate.getDate() - days);
-        const tenantObjId = new mongoose.Types.ObjectId(tenantId);
-
-        // Run all independent indexed queries in parallel
-        const [
-          storeInfo,
-          themeInfo,
-          totalOrders,
-          totalCustomers,
-          revenueResult,
-          recentOrders,
-          subscription,
-          productStatusAgg,
-          topProducts,
-          categoryStatusAgg,
-          totalVisits,
-        ] = await Promise.all([
-          Tenant.findById(tenantId)
-            .select("name slug logo customDomain contactPhone contactEmail settings showDemoSeed")
-            .lean(),
-          Theme.findOne({ tenantId })
-            .select("themeId primaryColor banner footer shippingZones defaultShippingCost")
-            .lean(),
-          Order.countDocuments({ tenantId: tenantObjId, createdAt: { $gte: startDate } }),
-          Customer.countDocuments({ tenantId: tenantObjId }),
-          // Exact lowercase enum match uses compound index { tenantId: 1, status: 1, createdAt: -1 }
-          Order.aggregate([
-            {
-              $match: {
-                tenantId: tenantObjId,
-                status: "delivered",
-                createdAt: { $gte: startDate },
-              },
-            },
-            { $group: { _id: null, totalRevenue: { $sum: "$totalPrice" } } },
-          ]),
-          Order.find({ tenantId: tenantObjId }).sort({ createdAt: -1 }).limit(5).lean(),
-          SubscriptionService.getTenantSubscription(String(tenantId)),
-          Product.aggregate([
-            { $match: { tenantId: tenantObjId } },
-            { $group: { _id: "$status", count: { $sum: 1 } } },
-          ]),
-          Product.find({ tenantId: tenantObjId })
-            .sort({ salesCount: -1 })
-            .limit(4)
-            .select("title name slug salesCount discountedPrice originalPrice price images stock status")
-            .lean(),
-          Category.aggregate([
-            { $match: { tenantId: tenantObjId } },
-            { $group: { _id: "$status", count: { $sum: 1 } } },
-          ]),
-          StoreVisit.countDocuments({ tenantId: tenantObjId, createdAt: { $gte: startDate } }),
-        ]);
-
-        const totalRevenue =
-          revenueResult.length > 0 ? revenueResult[0].totalRevenue : 0;
-
-        let conversionRate = 0;
-        if (totalVisits > 0) {
-          conversionRate = parseFloat(
-            ((totalOrders / totalVisits) * 100).toFixed(2),
-          );
-          if (conversionRate > 100) conversionRate = 100;
-        }
-
-        // Calculate product & category stats from index-covered group counts
-        let totalProds = 0;
-        let draftProds = 0;
-        for (const row of productStatusAgg) {
-          const cnt = Number(row.count) || 0;
-          totalProds += cnt;
-          if (row._id === "DRAFT") draftProds += cnt;
-        }
-
-        let totalCats = 0;
-        let inactiveCats = 0;
-        for (const row of categoryStatusAgg) {
-          const cnt = Number(row.count) || 0;
-          totalCats += cnt;
-          if (row._id === "INACTIVE") inactiveCats += cnt;
-        }
-
-        const categoryStats = {
-          total: totalCats,
-          active: totalCats - inactiveCats,
-          inactive: inactiveCats,
-        };
-
-        const productStats = {
-          total: totalProds,
-          active: totalProds - draftProds,
-          inactive: draftProds,
-        };
-
-        // Calculate Store Setup & Visual Polish Score
-        const hasLogo = Boolean(storeInfo?.logo);
-        const hasProducts = (totalProds - draftProds) >= 1;
-        const hasBanner = Boolean(
-          (themeInfo?.banner?.images && themeInfo.banner.images.length > 0) ||
-          themeInfo?.banner?.image?.secure_url
-        );
-        const hasCategories = totalCats >= 1;
-        const hasShipping = Boolean(
-          (themeInfo?.shippingZones && themeInfo.shippingZones.length > 0) ||
-          (typeof themeInfo?.defaultShippingCost === "number" && themeInfo.defaultShippingCost > 0)
-        );
-        const hasPolicies = Boolean(
-          themeInfo?.footer?.policies?.returnPolicy ||
-          themeInfo?.footer?.policies?.termsAndConditions
-        );
-        const hasContact = Boolean(
-          storeInfo?.contactPhone ||
-          themeInfo?.footer?.contactInfo?.phone ||
-          storeInfo?.contactEmail
-        );
-        const hasCustomDomain = Boolean(storeInfo?.customDomain);
-
-        const setupSteps = [
-          {
-            id: "logo",
-            title: "Store Brand Logo",
-            titleBn: "স্টোরের লোগো আপলোড",
-            description: "Add a crisp, high-resolution logo to build brand trust and look professional.",
-            category: "appearance",
-            completed: hasLogo,
-            isOptional: false,
-            link: "/dashboard/profile#store-logo-section",
-            weight: 15,
-          },
-          {
-            id: "banner",
-            title: "Hero Banner & Aesthetic Theme",
-            titleBn: "হিরো ব্যানার ও সুন্দর ডিজাইন",
-            description: "Upload eye-catching storefront banners and set your theme primary color.",
-            category: "appearance",
-            completed: hasBanner,
-            isOptional: false,
-            link: "/dashboard/themes?tab=banner",
-            weight: 20,
-          },
-          {
-            id: "products",
-            title: "Products in Catalog",
-            titleBn: "ক্যাটালগে সক্রিয় পণ্য যোগ",
-            description: "Add active products with rich photos, detailed descriptions, and prices.",
-            category: "catalog",
-            completed: hasProducts,
-            isOptional: false,
-            link: "/dashboard/products",
-            weight: 20,
-          },
-          {
-            id: "categories",
-            title: "Product Categories",
-            titleBn: "ক্যাটাগরি সাজানো",
-            description: "Organize items into clear collections so shoppers can browse easily.",
-            category: "catalog",
-            completed: hasCategories,
-            isOptional: false,
-            link: "/dashboard/categories",
-            weight: 15,
-          },
-          {
-            id: "shipping",
-            title: "Delivery Charges & Shipping Zones",
-            titleBn: "ডেলিভারি চার্জ নির্ধারণ",
-            description: "Specify delivery costs for inside and outside your main delivery city.",
-            category: "operations",
-            completed: hasShipping,
-            isOptional: false,
-            link: "/dashboard/themes?tab=shipping",
-            weight: 10,
-          },
-          {
-            id: "contact",
-            title: "Customer Hotline & Contact Info",
-            titleBn: "হটলাইন ও যোগাযোগ তথ্য",
-            description: "Add official phone number and address so customers can reach you.",
-            category: "trust",
-            completed: hasContact,
-            isOptional: false,
-            link: "/dashboard/profile#customer-support-section",
-            weight: 10,
-          },
-          {
-            id: "policies",
-            title: "Return & Exchange Policy",
-            titleBn: "রিটার্ন ও এক্সচেঞ্জ পলিসি",
-            description: "Give buyers confidence by explaining how returns and refunds work.",
-            category: "trust",
-            completed: hasPolicies,
-            isOptional: false,
-            link: "/dashboard/themes?tab=footer&policy=returnPolicy",
-            weight: 10,
-          },
-          {
-            id: "domain",
-            title: "Custom Domain Connection",
-            titleBn: "নিজস্ব কাস্টম ডোমেইন (ঐচ্ছিক)",
-            description: "Connect your custom .com or .tech domain to enhance credibility (Optional).",
-            category: "branding",
-            completed: hasCustomDomain,
-            isOptional: true,
-            link: "/dashboard/domain",
-            weight: 0,
-          },
-        ];
-
-        const requiredSteps = setupSteps.filter((s) => !s.isOptional);
-        const completedRequiredWeight = requiredSteps.reduce(
-          (acc, s) => acc + (s.completed ? s.weight : 0),
-          0
-        );
-        const storeSetupScore = Math.min(100, Math.round(completedRequiredWeight));
-        const completedStepsCount = setupSteps.filter((s) => s.completed).length;
-
-        const storeSetup = {
-          score: storeSetupScore,
-          completedCount: completedStepsCount,
-          totalCount: setupSteps.length,
-          requiredCompletedCount: requiredSteps.filter((s) => s.completed).length,
-          requiredTotalCount: requiredSteps.length,
-          steps: setupSteps,
-        };
-
-        return {
-          store: storeInfo,
-          stats: {
-            totalRevenue,
-            totalOrders,
-            totalCustomers,
-            conversionRate,
-            totalVisits,
-          },
-          recentOrders,
-          subscription,
-          productStats,
-          topProducts,
-          categoryStats,
-          storeSetup,
-        };
+        const computed = await computeDashboardSummary(tenantId, days);
+        void CacheService.set(staleKey, computed, {
+          group: "merchant_dashboard",
+          ttlSeconds: 300,
+        });
+        return computed;
       },
       {
         group: "merchant_dashboard",
@@ -534,7 +587,7 @@ const getDashboardSummary = asyncHandler(
       }
     );
 
-    res.locals.cacheStatus = hit ? "HIT" : "MISS";
+    res.locals.cacheStatus = "MISS";
     ApiResponse.sendSuccess(res, 200, "Dashboard summary retrieved", summary);
   },
 );

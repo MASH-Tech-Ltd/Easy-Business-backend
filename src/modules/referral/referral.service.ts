@@ -13,6 +13,9 @@ import { Subscription } from '../subscription/subscription.model';
 import { Package } from '../package/package.model';
 import { notificationService } from '../notification/notification.service';
 import { AffiliateReferralService } from '../affiliate/services/referral.service';
+import { CacheService } from '../../services/cache/cache.service';
+import { CacheKeys } from '../../services/cache/cache.keys';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 /**
  * Validates a referral code for registration or public verification.
@@ -254,7 +257,11 @@ const updateReferral = async (id: string, payload: Partial<IReferral>) => {
     referral.isActive = Boolean(payload.isActive);
   }
 
-  return await referral.save();
+  const saved = await referral.save();
+  if (saved.referrerTenantId) {
+    void CacheInvalidation.invalidateMerchantReferral(String(saved.referrerTenantId));
+  }
+  return saved;
 };
 
 /**
@@ -267,7 +274,11 @@ const toggleStatus = async (id: string) => {
   }
 
   referral.isActive = !referral.isActive;
-  return await referral.save();
+  const saved = await referral.save();
+  if (saved.referrerTenantId) {
+    void CacheInvalidation.invalidateMerchantReferral(String(saved.referrerTenantId));
+  }
+  return saved;
 };
 
 /**
@@ -279,7 +290,11 @@ const deleteReferral = async (id: string) => {
     throw new CustomError(404, 'Referral code not found.');
   }
 
+  const refTenantId = referral.referrerTenantId ? String(referral.referrerTenantId) : '';
   await Referral.findByIdAndDelete(id);
+  if (refTenantId) {
+    void CacheInvalidation.invalidateMerchantReferral(refTenantId);
+  }
   return { message: 'Referral code deleted successfully.' };
 };
 
@@ -335,103 +350,117 @@ const getReferralUsages = async (query: any) => {
  * Get or create a merchant's personal referral code & points wallet.
  */
 const getOrCreateMerchantReferral = async (userId: string, tenantId: string) => {
-  const tenant = await Tenant.findById(tenantId);
-  if (!tenant) {
-    throw new CustomError(404, 'Store not found.');
-  }
+  const cacheKey = CacheKeys.merchantReferralSummary(String(tenantId));
+  const { value } = await CacheService.getOrSet(
+    cacheKey,
+    async () => {
+      // Run all 5 independent MongoDB reads in ONE parallel round-trip with .lean()
+      const [tenant, existingReferral, existingReward, referralsList, withdrawals] = await Promise.all([
+        Tenant.findById(tenantId).select('name slug').lean(),
+        Referral.findOne({ referrerTenantId: tenantId, isMerchantCode: true })
+          .select('code pointsPerReferral extraDays')
+          .lean(),
+        ReferralReward.findOne({ tenantId })
+          .select('usablePoints pendingPoints totalPoints withdrawnPoints totalTakaWithdrawn')
+          .lean(),
+        ReferralUsage.find({ referrerTenantId: tenantId })
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .populate('referredUserId', 'name email')
+          .populate('referredTenantId', 'name slug')
+          .lean(),
+        ReferralWithdrawal.find({ tenantId })
+          .sort({ createdAt: -1 })
+          .limit(20)
+          .lean(),
+      ]);
 
-  // 1. Check if referral code already exists for this merchant tenant
-  let referral = await Referral.findOne({
-    referrerTenantId: tenantId,
-    isMerchantCode: true,
-  });
-
-  if (!referral) {
-    // Generate clean unique code based on store name (fallback to slug or SHOP)
-    const rawName = (tenant.name || tenant.slug || 'SHOP')
-      .replace(/[^A-Za-z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 8);
-    const cleanPrefix = rawName.length >= 3 ? rawName : 'SHOP';
-    const randomSuffix = Math.floor(100 + Math.random() * 900);
-    const code = `${cleanPrefix}${randomSuffix}`;
-
-    try {
-      referral = await Referral.create({
-        code,
-        offerType: 'trial_extension',
-        extraDays: 10,
-        description: `Referral code for ${tenant.name}`,
-        referrerName: tenant.name,
-        referrerUserId: userId,
-        referrerTenantId: tenantId,
-        isMerchantCode: true,
-        pointsPerReferral: 20,
-        isActive: true,
-        maxUses: null,
-      });
-    } catch (createErr: any) {
-      // If concurrent request created a code at the same millisecond, fetch existing
-      referral = await Referral.findOne({
-        referrerTenantId: tenantId,
-        isMerchantCode: true,
-      });
-      if (!referral) {
-        throw createErr;
+      if (!tenant) {
+        throw new CustomError(404, 'Store not found.');
       }
-    }
-  }
 
-  // 2. Get or initialize points reward wallet
-  let reward = await ReferralReward.findOne({ tenantId });
-  if (!reward) {
-    try {
-      reward = await ReferralReward.create({
-        tenantId,
-        userId,
-        totalPoints: 0,
-        pendingPoints: 0,
-        usablePoints: 0,
-        withdrawnPoints: 0,
-        totalTakaWithdrawn: 0,
-      });
-    } catch (rewardErr: any) {
-      reward = await ReferralReward.findOne({ tenantId });
-      if (!reward) throw rewardErr;
-    }
-  }
+      let referral: any = existingReferral;
+      if (!referral) {
+        const rawName = (tenant.name || tenant.slug || 'SHOP')
+          .replace(/[^A-Za-z0-9]/g, '')
+          .toUpperCase()
+          .slice(0, 8);
+        const cleanPrefix = rawName.length >= 3 ? rawName : 'SHOP';
+        const randomSuffix = Math.floor(100 + Math.random() * 900);
+        const code = `${cleanPrefix}${randomSuffix}`;
 
-  // 3. Get recent referral usages (friends invited)
-  const referralsList = await ReferralUsage.find({ referrerTenantId: tenantId })
-    .sort({ createdAt: -1 })
-    .limit(50)
-    .populate('referredUserId', 'name email')
-    .populate('referredTenantId', 'name slug')
-    .lean();
+        try {
+          const created = await Referral.create({
+            code,
+            offerType: 'trial_extension',
+            extraDays: 10,
+            description: `Referral code for ${tenant.name}`,
+            referrerName: tenant.name,
+            referrerUserId: userId,
+            referrerTenantId: tenantId,
+            isMerchantCode: true,
+            pointsPerReferral: 20,
+            isActive: true,
+            maxUses: null,
+          });
+          referral = created.toObject();
+        } catch (createErr: any) {
+          referral = await Referral.findOne({
+            referrerTenantId: tenantId,
+            isMerchantCode: true,
+          })
+            .select('code pointsPerReferral extraDays')
+            .lean();
+          if (!referral) throw createErr;
+        }
+      }
 
-  // 4. Get recent withdrawal requests
-  const withdrawals = await ReferralWithdrawal.find({ tenantId })
-    .sort({ createdAt: -1 })
-    .limit(20)
-    .lean();
+      let reward: any = existingReward;
+      if (!reward) {
+        try {
+          const createdReward = await ReferralReward.create({
+            tenantId,
+            userId,
+            totalPoints: 0,
+            pendingPoints: 0,
+            usablePoints: 0,
+            withdrawnPoints: 0,
+            totalTakaWithdrawn: 0,
+          });
+          reward = createdReward.toObject();
+        } catch (rewardErr: any) {
+          reward = await ReferralReward.findOne({ tenantId })
+            .select('usablePoints pendingPoints totalPoints withdrawnPoints totalTakaWithdrawn')
+            .lean();
+          if (!reward) throw rewardErr;
+        }
+      }
 
-  return {
-    referralCode: referral.code,
-    referralLink: `/register?ref=${referral.code}`,
-    pointsPerReferral: referral.pointsPerReferral || 20,
-    extraDaysForFriend: referral.extraDays || 10,
-    wallet: {
-      usablePoints: reward.usablePoints,
-      pendingPoints: reward.pendingPoints,
-      totalPoints: reward.totalPoints,
-      withdrawnPoints: reward.withdrawnPoints,
-      totalTakaWithdrawn: reward.totalTakaWithdrawn,
-      usableTaka: reward.usablePoints, // 1 point = 1 Taka
-      pendingTaka: reward.pendingPoints,
+      return {
+        referralCode: referral.code,
+        referralLink: `/register?ref=${referral.code}`,
+        pointsPerReferral: referral.pointsPerReferral || 20,
+        extraDaysForFriend: referral.extraDays || 10,
+        wallet: {
+          usablePoints: reward.usablePoints || 0,
+          pendingPoints: reward.pendingPoints || 0,
+          totalPoints: reward.totalPoints || 0,
+          withdrawnPoints: reward.withdrawnPoints || 0,
+          totalTakaWithdrawn: reward.totalTakaWithdrawn || 0,
+          usableTaka: reward.usablePoints || 0, // 1 point = 1 Taka
+          pendingTaka: reward.pendingPoints || 0,
+        },
+        referralsList,
+        withdrawals,
+      };
     },
-    referralsList,
-    withdrawals,
-  };
+    {
+      group: 'merchant_dashboard',
+      ttlSeconds: 120,
+    }
+  );
+
+  return value;
 };
 
 /**
@@ -525,6 +554,7 @@ const unlockReferralPointsForSubscription = async (
       );
       await reward.save();
     }
+    void CacheInvalidation.invalidateMerchantReferral(String(usage.referrerTenantId));
 
     // Send real-time notification to the referrer
     try {
@@ -592,7 +622,9 @@ const requestPointsWithdrawal = async (
     createdAt: new Date(),
   });
 
-  return await withdrawal.save();
+  const savedWithdrawal = await withdrawal.save();
+  void CacheInvalidation.invalidateMerchantReferral(String(tenantId));
+  return savedWithdrawal;
 };
 
 /**
@@ -670,7 +702,11 @@ const processWithdrawal = async (
     }
   }
 
-  return await withdrawal.save();
+  const savedWithdrawal = await withdrawal.save();
+  if (withdrawal.tenantId) {
+    void CacheInvalidation.invalidateMerchantReferral(String(withdrawal.tenantId));
+  }
+  return savedWithdrawal;
 };
 
 export const ReferralService = {

@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { ITenant } from './tenant.interface';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 const tenantSchema = new Schema<ITenant>(
   {
@@ -44,5 +45,15 @@ tenantSchema.index({ domain: 1, status: 1 });
 tenantSchema.index({ ownerId: 1 });
 tenantSchema.index({ status: 1, updatedAt: -1 });
 tenantSchema.index({ createdAt: -1 });
+
+tenantSchema.post('save', function () {
+  void CacheInvalidation.invalidateAdminTenants();
+});
+tenantSchema.post('findOneAndUpdate', function () {
+  void CacheInvalidation.invalidateAdminTenants();
+});
+tenantSchema.post('findOneAndDelete', function () {
+  void CacheInvalidation.invalidateAdminTenants();
+});
 
 export const Tenant = model<ITenant>('Tenant', tenantSchema);

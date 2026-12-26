@@ -1,4 +1,5 @@
 import { Schema, model, Document, Types } from 'mongoose';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 /* ───────────────────────── Storage gauge (per merchant) ───────────────────────── */
 export interface IMerchantStorageState extends Document {
@@ -241,4 +242,13 @@ const purchaseSchema = new Schema<IResourceAddonPurchase>(
 purchaseSchema.index({ paymentSubmissionId: 1 }, { unique: true, partialFilterExpression: { paymentSubmissionId: { $type: 'objectId' } } });
 purchaseSchema.index({ tenantId: 1, status: 1, category: 1 });
 purchaseSchema.index({ status: 1, expiresAt: 1 });
+purchaseSchema.post('save', function () {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+});
+purchaseSchema.post('findOneAndUpdate', function () {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+});
+purchaseSchema.post('updateOne', function () {
+  void CacheInvalidation.invalidateAdminAddonRequests();
+});
 export const ResourceAddonPurchase = model<IResourceAddonPurchase>('ResourceAddonPurchase', purchaseSchema);
