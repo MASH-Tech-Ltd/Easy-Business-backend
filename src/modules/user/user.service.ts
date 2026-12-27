@@ -2,6 +2,7 @@ import { User } from '../auth/auth.model';
 import { IUser } from '../auth/auth.interface';
 import { MediaService } from '../media/media.service';
 import { Referral, ReferralUsage, ReferralReward, ReferralWithdrawal } from '../referral/referral.model';
+import { AffiliateAdminService } from '../affiliate/services/affiliate-admin.service';
 
 // SECURITY FIX (Mass Assignment): Whitelist only the fields a user can update on their own profile.
 // Prevents attackers from sending { "role": "super_admin", "tenantId": "..." } in the request body.
@@ -65,6 +66,7 @@ const deleteUser = async (id: string): Promise<IUser | null> => {
     await ReferralUsage.deleteMany({ referrerUserId: id });
     await ReferralReward.deleteMany({ userId: id });
     await ReferralWithdrawal.deleteMany({ userId: id });
+    await AffiliateAdminService.deleteAffiliateByUserId(id);
   }
   return result;
 };

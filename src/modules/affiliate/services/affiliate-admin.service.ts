@@ -27,10 +27,57 @@ import { notificationService } from '../../notification/notification.service';
 let adminOverviewCache: { data: any; expiresAt: number } | null = null;
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 15 * 1000;
 
+/**
+ * Deletes Affiliate documents and all their linked referral, commission,
+ * withdrawal, ledger, and audit log records, then clears overview cache.
+ */
+const deleteAffiliatesByIds = async (affiliateIds: Types.ObjectId[]) => {
+  if (!affiliateIds.length) return 0;
+  await Promise.all([
+    Affiliate.deleteMany({ _id: { $in: affiliateIds } }),
+    AffiliateReferral.deleteMany({ affiliateId: { $in: affiliateIds } }),
+    AffiliateCommission.deleteMany({ affiliateId: { $in: affiliateIds } }),
+    AffiliateWithdrawal.deleteMany({ affiliateId: { $in: affiliateIds } }),
+    AffiliateLedger.deleteMany({ affiliateId: { $in: affiliateIds } }),
+    AffiliateAuditLog.deleteMany({ affiliateId: { $in: affiliateIds } }),
+  ]);
+  adminOverviewCache = null;
+  return affiliateIds.length;
+};
+
+/**
+ * Removes any orphaned Affiliate records whose linked User was deleted.
+ */
+const cleanupOrphanedAffiliates = async () => {
+  const allAffiliates = await Affiliate.find({}).select('_id userId').lean();
+  if (!allAffiliates.length) return 0;
+
+  const userIds = allAffiliates.map((a: any) => a.userId).filter(Boolean);
+  const existingUsers = await User.find({ _id: { $in: userIds } }).select('_id').lean();
+  const existingSet = new Set(existingUsers.map((u: any) => String(u._id)));
+
+  const orphanIds = allAffiliates
+    .filter((a: any) => !a.userId || !existingSet.has(String(a.userId)))
+    .map((a: any) => a._id as Types.ObjectId);
+
+  return deleteAffiliatesByIds(orphanIds);
+};
+
+/**
+ * Cascade-deletes an affiliate profile and all linked records when a User is deleted.
+ */
+const deleteAffiliateByUserId = async (userId: string) => {
+  const matching = await Affiliate.find({ userId }).select('_id').lean();
+  const ids = matching.map((a: any) => a._id as Types.ObjectId);
+  return deleteAffiliatesByIds(ids);
+};
+
 const getAdminOverviewStats = async () => {
   if (adminOverviewCache && Date.now() < adminOverviewCache.expiresAt) {
     return adminOverviewCache.data;
   }
+
+  await cleanupOrphanedAffiliates();
 
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -132,6 +179,7 @@ const getAdminOverviewStats = async () => {
  * Section 10.2: Paginated Affiliates Management Table with search, status filter, and sorting.
  */
 const getAdminAffiliatesList = async (query: any = {}) => {
+  await cleanupOrphanedAffiliates();
   const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
   const { search, status, sortBy = 'newest' } = query;
 
@@ -766,5 +814,7 @@ export const AffiliateAdminService = {
   getAdminWithdrawalsList,
   processAffiliateWithdrawal,
   getAdminAuditLogs,
+  deleteAffiliateByUserId,
+  cleanupOrphanedAffiliates,
 };
 
