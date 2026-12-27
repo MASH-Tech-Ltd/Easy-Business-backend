@@ -20,6 +20,38 @@ export function invalidateStorefrontThemeCache(tenantId: string) {
   void CacheInvalidation.invalidateStoreSettings(tenantId);
 }
 
+// Short 60s in-memory fallback for random product sampling when Redis is unavailable,
+// so refreshing the storefront within 1 minute always shows the exact same products.
+const RANDOM_PRODUCTS_TTL_MS = 60 * 1000;
+const randomProductsFallbackCache = new Map<string, { payload: any; expiresAt: number }>();
+
+const getOrSetRandomFallback = async <T>(
+  cacheKey: string,
+  ttlSeconds: number,
+  loader: () => Promise<T>
+): Promise<{ value: T; hit: boolean }> => {
+  const cachedMem = randomProductsFallbackCache.get(cacheKey);
+  if (cachedMem && cachedMem.expiresAt > Date.now()) {
+    return { value: cachedMem.payload as T, hit: true };
+  }
+
+  const res = await CacheService.getOrSet<T>(cacheKey, loader, {
+    group: 'product',
+    ttlSeconds,
+  });
+
+  if (randomProductsFallbackCache.size > 500) {
+    const firstKey = randomProductsFallbackCache.keys().next().value;
+    if (firstKey) randomProductsFallbackCache.delete(firstKey);
+  }
+  randomProductsFallbackCache.set(cacheKey, {
+    payload: res.value,
+    expiresAt: Date.now() + ttlSeconds * 1000,
+  });
+
+  return res;
+};
+
 // Prevent stale browser/CDN HTTP caching; backend Redis handles fast caching with instant invalidation
 const setStorefrontCacheHeaders = (res: Response, _maxAge = 0, _sMaxAge = 0) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -451,81 +483,103 @@ const getProducts = asyncHandler(async (req: Request, res: Response) => {
     return ApiResponse.sendSuccess(res, 200, "Products retrieved successfully", cachedPayload);
   }
 
-  // Random sort path (uncached by design)
-  res.locals.cacheStatus = 'BYPASS';
-  const activeCategoryIds = await getActiveCategoryIds(tenantId);
-
-  const query: any = {
-    tenantId,
-    status: "ACTIVE",
-    categoryId: { $in: activeCategoryIds },
-  };
-
-  if (categoryId) {
-    const rawCatStr = String(categoryId).trim();
-    let requestedCatId: Types.ObjectId | null = null;
-    if (Types.ObjectId.isValid(rawCatStr)) {
-      requestedCatId = new Types.ObjectId(rawCatStr);
-    } else {
-      const foundCat = await Category.findOne({
-        tenantId,
-        slug: rawCatStr,
-        status: { $nin: ['DRAFT', 'INACTIVE'] },
-      }).select("_id").lean();
-      if (foundCat) {
-        requestedCatId = foundCat._id as Types.ObjectId;
-      }
-    }
-
-    if (requestedCatId && activeCategoryIds.some((id) => id.equals(requestedCatId!))) {
-      query.categoryId = requestedCatId;
-    } else {
-      query.categoryId = new Types.ObjectId();
-    }
-  }
-
-  if (brand) query.brand = { $regex: (brand as string).slice(0, 50), $options: "i" };
-  if (inStock === "true") query.stock = { $gt: 0 };
-  if (minPrice !== undefined || maxPrice !== undefined) {
-    query.discountedPrice = {};
-    if (minPrice !== undefined) query.discountedPrice.$gte = Number(minPrice);
-    if (maxPrice !== undefined) query.discountedPrice.$lte = Number(maxPrice);
-  }
-
-  const matchQuery: any = { ...query };
-  const inStockMatch = { ...matchQuery, stock: { $gt: 0 } };
-  const outOfStockMatch = { ...matchQuery, $or: [{ stock: { $lte: 0 } }, { stock: null }] };
-
-  const inStockCount = await Product.countDocuments(inStockMatch);
-  let sampleDocs: any[] = [];
-
-  if (inStockCount > 0) {
-    sampleDocs = await Product.aggregate([
-      { $match: inStockMatch },
-      { $sample: { size: limitNum } }
-    ]);
-  }
-
-  if (sampleDocs.length < limitNum) {
-    const needed = limitNum - sampleDocs.length;
-    const outOfStockRandom = await Product.aggregate([
-      { $match: outOfStockMatch },
-      { $sample: { size: needed } }
-    ]);
-    sampleDocs = [...sampleDocs, ...outOfStockRandom];
-  }
-
-  const populatedDocs = await Product.populate(sampleDocs, { path: "categoryId" });
-  const total = await Product.countDocuments(query);
-
-  return ApiResponse.sendSuccess(res, 200, "Products retrieved successfully", {
-    data: populatedDocs,
-    pagination: {
-      total,
-      page: pageNum,
-      totalPages: Math.ceil(total / limitNum),
-    },
+  // Random sort path — cached for 60 seconds so page refreshes within 1 minute keep the same products
+  const prodVer = await CacheService.getVersion(CacheKeys.storeProductVersion(storeIdStr));
+  const randomCacheKey = CacheKeys.storeProductsList(storeIdStr, prodVer, {
+    page: pageNum,
+    limit: limitNum,
+    sort: 'random',
+    categoryId,
+    minPrice,
+    maxPrice,
+    inStock,
+    brand,
+    search,
   });
+
+  const { value: randomPayload, hit: randomHit } = await getOrSetRandomFallback(
+    randomCacheKey,
+    60,
+    async () => {
+      const activeCategoryIds = await getActiveCategoryIds(tenantId);
+
+      const query: any = {
+        tenantId,
+        status: "ACTIVE",
+        categoryId: { $in: activeCategoryIds },
+      };
+
+      if (categoryId) {
+        const rawCatStr = String(categoryId).trim();
+        let requestedCatId: Types.ObjectId | null = null;
+        if (Types.ObjectId.isValid(rawCatStr)) {
+          requestedCatId = new Types.ObjectId(rawCatStr);
+        } else {
+          const foundCat = await Category.findOne({
+            tenantId,
+            slug: rawCatStr,
+            status: { $nin: ['DRAFT', 'INACTIVE'] },
+          }).select("_id").lean();
+          if (foundCat) {
+            requestedCatId = foundCat._id as Types.ObjectId;
+          }
+        }
+
+        if (requestedCatId && activeCategoryIds.some((id) => id.equals(requestedCatId!))) {
+          query.categoryId = requestedCatId;
+        } else {
+          query.categoryId = new Types.ObjectId();
+        }
+      }
+
+      if (brand) query.brand = { $regex: (brand as string).slice(0, 50), $options: "i" };
+      if (inStock === "true") query.stock = { $gt: 0 };
+      if (minPrice !== undefined || maxPrice !== undefined) {
+        query.discountedPrice = {};
+        if (minPrice !== undefined) query.discountedPrice.$gte = Number(minPrice);
+        if (maxPrice !== undefined) query.discountedPrice.$lte = Number(maxPrice);
+      }
+
+      const matchQuery: any = { ...query };
+      const inStockMatch = { ...matchQuery, stock: { $gt: 0 } };
+      const outOfStockMatch = { ...matchQuery, $or: [{ stock: { $lte: 0 } }, { stock: null }] };
+
+      const inStockCount = await Product.countDocuments(inStockMatch);
+      let sampleDocs: any[] = [];
+
+      if (inStockCount > 0) {
+        sampleDocs = await Product.aggregate([
+          { $match: inStockMatch },
+          { $sample: { size: limitNum } }
+        ]);
+      }
+
+      if (sampleDocs.length < limitNum) {
+        const needed = limitNum - sampleDocs.length;
+        const outOfStockRandom = await Product.aggregate([
+          { $match: outOfStockMatch },
+          { $sample: { size: needed } }
+        ]);
+        sampleDocs = [...sampleDocs, ...outOfStockRandom];
+      }
+
+      const populatedDocs = await Product.populate(sampleDocs, { path: "categoryId" });
+      const total = await Product.countDocuments(query);
+
+      return {
+        data: populatedDocs,
+        pagination: {
+          total,
+          page: pageNum,
+          totalPages: Math.ceil(total / limitNum),
+        },
+      };
+    }
+  );
+
+  res.locals.cacheStatus = randomHit ? 'HIT' : 'MISS';
+  res.setHeader('X-Cache', randomHit ? 'HIT' : 'MISS');
+  return ApiResponse.sendSuccess(res, 200, "Products retrieved successfully", randomPayload);
 });
 
 const getBestsellingProducts = asyncHandler(
@@ -661,53 +715,65 @@ const getJustForYouProducts = asyncHandler(
     const rawLimit = parseInt((req.query.limit as string) || '8', 10);
     const limitNum = Math.min(Math.max(1, isNaN(rawLimit) ? 8 : rawLimit), 50);
 
-    // For storefront only: exclude products whose category is DRAFT or INACTIVE
-    const activeCategoryIds = await getActiveCategoryIds(tenantId);
+    const storeIdStr = tenantId.toString();
+    const prodVer = await CacheService.getVersion(CacheKeys.storeProductVersion(storeIdStr));
+    const jfyCacheKey = CacheKeys.storeJustForYou(storeIdStr, prodVer, limitNum);
 
-    const objectTenantId = new Types.ObjectId(tenantId);
-    const inStockDocs = await Product.aggregate([
-      {
-        $match: {
-          tenantId: objectTenantId,
-          status: "ACTIVE",
-          categoryId: { $in: activeCategoryIds },
-          $expr: {
-            $gt: [
-              { $convert: { input: "$stock", to: "int", onError: 0, onNull: 0 } },
-              0
-            ]
-          }
-        }
-      },
-      { $sample: { size: limitNum } },
-    ]);
-    let randomDocs = inStockDocs;
+    const { value: populatedDocs, hit } = await getOrSetRandomFallback(
+      jfyCacheKey,
+      60,
+      async () => {
+        // For storefront only: exclude products whose category is DRAFT or INACTIVE
+        const activeCategoryIds = await getActiveCategoryIds(tenantId);
 
-    if (randomDocs.length < limitNum) {
-      const needed = limitNum - randomDocs.length;
-      const outOfStockDocs = await Product.aggregate([
-        {
-          $match: {
-            tenantId: objectTenantId,
-            status: "ACTIVE",
-            categoryId: { $in: activeCategoryIds },
-            $expr: {
-              $lte: [
-                { $convert: { input: "$stock", to: "int", onError: 0, onNull: 0 } },
-                0
-              ]
+        const objectTenantId = new Types.ObjectId(tenantId);
+        const inStockDocs = await Product.aggregate([
+          {
+            $match: {
+              tenantId: objectTenantId,
+              status: "ACTIVE",
+              categoryId: { $in: activeCategoryIds },
+              $expr: {
+                $gt: [
+                  { $convert: { input: "$stock", to: "int", onError: 0, onNull: 0 } },
+                  0
+                ]
+              }
             }
-          }
-        },
-        { $sample: { size: needed } },
-      ]);
-      randomDocs = [...randomDocs, ...outOfStockDocs];
-    }
+          },
+          { $sample: { size: limitNum } },
+        ]);
+        let randomDocs = inStockDocs;
 
-    const populatedDocs = await Product.populate(randomDocs, {
-      path: "categoryId",
-    });
+        if (randomDocs.length < limitNum) {
+          const needed = limitNum - randomDocs.length;
+          const outOfStockDocs = await Product.aggregate([
+            {
+              $match: {
+                tenantId: objectTenantId,
+                status: "ACTIVE",
+                categoryId: { $in: activeCategoryIds },
+                $expr: {
+                  $lte: [
+                    { $convert: { input: "$stock", to: "int", onError: 0, onNull: 0 } },
+                    0
+                  ]
+                }
+              }
+            },
+            { $sample: { size: needed } },
+          ]);
+          randomDocs = [...randomDocs, ...outOfStockDocs];
+        }
 
+        return await Product.populate(randomDocs, {
+          path: "categoryId",
+        });
+      }
+    );
+
+    res.locals.cacheStatus = hit ? 'HIT' : 'MISS';
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
     setStorefrontCacheHeaders(res, 20, 45);
     ApiResponse.sendSuccess(
       res,

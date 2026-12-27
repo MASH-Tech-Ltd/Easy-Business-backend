@@ -4,6 +4,11 @@ import { authMiddleware } from "../../middleware/authMiddleware";
 
 const router = Router();
 
+router.get(
+  "/demo-stores-status",
+  authMiddleware("super_admin"),
+  SeedController.getDemoStoresStatus,
+);
 router.post(
   "/generate-demo-store",
   authMiddleware("super_admin"),
@@ -14,6 +19,16 @@ router.post(
   authMiddleware("super_admin"),
   SeedController.generateAllDemoStores,
 );
+router.post(
+  "/generate-all-showcase-stores",
+  authMiddleware("super_admin"),
+  SeedController.generateAllShowcaseStores,
+);
+router.patch(
+  "/demo-store-settings",
+  authMiddleware("super_admin"),
+  SeedController.updateDemoStoreSettings,
+);
 router.delete(
   "/delete-demo-store",
   authMiddleware("super_admin"),
@@ -23,6 +38,11 @@ router.delete(
   "/delete-all-demo-stores",
   authMiddleware("super_admin"),
   SeedController.deleteAllDemoStores,
+);
+router.delete(
+  "/delete-all-showcase-stores",
+  authMiddleware("super_admin"),
+  SeedController.deleteAllShowcaseStores,
 );
 router.post(
   "/demo",

@@ -4,6 +4,26 @@ import { Product } from "../product/product.model";
 import { Types } from "mongoose";
 import ApiResponse from "../../utils/apiResponse";
 import { asyncHandler } from "../../utils/asyncHandler";
+import { getIO } from "../../socket";
+
+const emitSeedProgress = (payload: {
+  jobId: string;
+  scope: "showcase_single" | "showcase_all";
+  presetKey?: string;
+  storeName?: string;
+  completedStores?: number;
+  totalStores?: number;
+  percent: number;
+  stage: string;
+  status: "running" | "done" | "error";
+  error?: string;
+}) => {
+  try {
+    getIO().emit("seed_progress", payload);
+  } catch {
+    // Ignore if socket server is not yet initialized
+  }
+};
 
 const img = (url: string) => ({
   public_id: "seed/placeholder",
@@ -311,6 +331,11 @@ import { Subscription } from "../subscription/subscription.model";
 import { Theme } from "../theme/theme.model";
 import { GlobalSetting } from "../system/globalSetting.model";
 import config from "../../config";
+import { CacheInvalidation } from "../../services/cache/cache.invalidation";
+import {
+  SHOWCASE_DEMO_STORES,
+  ShowcaseDemoStoreConfig,
+} from "./bangladeshDemoStores.data";
 
 const DEMO_STORE_CONFIGS: Record<string, any> = {
   "design-01": {
@@ -727,11 +752,15 @@ async function seedSingleDemoStore(themeId: string, customSubdomain?: string) {
       contactPhone: storeConfig.footer?.contactInfo?.phone,
       contactAddress: storeConfig.footer?.contactInfo?.address,
       status: "active",
+      isOnline: true,
+      isPlatformDemo: true,
     });
     await tenant.save();
   } else {
     tenant.name = storeConfig.name;
     tenant.status = "active";
+    tenant.isOnline = true;
+    tenant.isPlatformDemo = true;
     tenant.domain = undefined;
     tenant.customDomain = undefined;
     tenant.domainStatus = undefined;
@@ -977,13 +1006,487 @@ async function seedSingleDemoStore(themeId: string, customSubdomain?: string) {
   };
 }
 
+const DEMO_MANAGER_PASSWORD = "Demo@1234!5235623";
+
+const getShowcaseConfig = (keyOrThemeId?: string): ShowcaseDemoStoreConfig | undefined => {
+  if (!keyOrThemeId) return undefined;
+  return SHOWCASE_DEMO_STORES.find(
+    (s) => s.presetKey === keyOrThemeId || s.defaultSubdomain === keyOrThemeId
+  );
+};
+
+/**
+ * Seeds a Bangladesh-relevant client showcase demo store with:
+ * - Exactly 10 categories
+ * - Exactly 100 products (10 per category)
+ */
+async function seedShowcaseDemoStore(
+  presetKey: string,
+  options?: {
+    customSubdomain?: string;
+    overrideThemeId?: string;
+    onProgress?: (percent: number, stage: string) => void;
+  }
+) {
+  const storeConfig = getShowcaseConfig(presetKey);
+  if (!storeConfig) {
+    throw new Error(`Unknown showcase demo store preset: ${presetKey}`);
+  }
+  const report = (pct: number, stage: string) => options?.onProgress?.(pct, stage);
+  report(10, `Preparing ${storeConfig.name}...`);
+
+  const subdomain = (options?.customSubdomain || storeConfig.defaultSubdomain)
+    .toLowerCase()
+    .trim();
+  const activeThemeId = options?.overrideThemeId || storeConfig.defaultThemeId;
+
+  // 1. Upsert Tenant
+  let tenant = await Tenant.findOne({ slug: subdomain });
+  if (!tenant) {
+    tenant = new Tenant({
+      name: storeConfig.name,
+      slug: subdomain,
+      domain: undefined,
+      customDomain: undefined,
+      logo: storeConfig.logo,
+      description: storeConfig.description,
+      contactEmail: storeConfig.footer.contactInfo.email,
+      contactPhone: storeConfig.footer.contactInfo.phone,
+      contactAddress: storeConfig.footer.contactInfo.address,
+      status: "active",
+      isOnline: true,
+      isOnlineByAdmin: true,
+      isPlatformDemo: true,
+    });
+    await tenant.save();
+  } else {
+    tenant.name = storeConfig.name;
+    tenant.status = "active";
+    tenant.isOnline = true;
+    tenant.isOnlineByAdmin = true;
+    tenant.isPlatformDemo = true;
+    tenant.domain = undefined;
+    tenant.customDomain = undefined;
+    tenant.domainStatus = undefined;
+    tenant.logo = storeConfig.logo;
+    tenant.description = storeConfig.description;
+    tenant.contactEmail = storeConfig.footer.contactInfo.email;
+    tenant.contactPhone = storeConfig.footer.contactInfo.phone;
+    tenant.contactAddress = storeConfig.footer.contactInfo.address;
+    await tenant.save();
+  }
+
+  // 2. Ensure Demo Merchant Manager User exists
+  const adminEmail = `${subdomain}@masheco.demo`;
+  let adminUser = await User.findOne({ email: adminEmail });
+  if (!adminUser) {
+    adminUser = new User({
+      name: `${storeConfig.name} Manager`,
+      email: adminEmail,
+      password: DEMO_MANAGER_PASSWORD,
+      role: "tenant_admin",
+      tenantId: tenant._id,
+    });
+    await adminUser.save();
+  } else {
+    adminUser.password = DEMO_MANAGER_PASSWORD;
+    adminUser.tenantId = tenant._id as Types.ObjectId;
+    await adminUser.save();
+  }
+  if (!tenant.ownerId) {
+    tenant.ownerId = adminUser._id as Types.ObjectId;
+    await tenant.save();
+  }
+
+  // 3. Ensure Active 365-Day Subscription
+  const oneYearLater = new Date();
+  oneYearLater.setDate(oneYearLater.getDate() + 365);
+  await Subscription.findOneAndUpdate(
+    { tenantId: tenant._id },
+    {
+      tenantId: tenant._id,
+      startDate: new Date(),
+      endDate: oneYearLater,
+      status: "active",
+      isTrial: true,
+    },
+    { upsert: true, returnDocument: "after" }
+  );
+
+  // 4. Upsert Theme
+  await Theme.findOneAndUpdate(
+    { tenantId: tenant._id },
+    {
+      tenantId: tenant._id,
+      themeId: activeThemeId,
+      primaryColor: storeConfig.primaryColor,
+      fontFamily: "Inter",
+      language: "en",
+      currencySymbol: "৳",
+      banner: storeConfig.banner,
+      footer: storeConfig.footer,
+      buttonColors: {
+        addToCart: storeConfig.primaryColor,
+        buyNow: storeConfig.primaryColor,
+      },
+      shippingZones: [
+        {
+          name: "Inside Dhaka City",
+          cost: 60,
+          division: "Dhaka",
+          districts: ["Dhaka"],
+        },
+        {
+          name: "Outside Dhaka (All BD)",
+          cost: 120,
+          division: "All",
+          districts: [],
+        },
+      ],
+      defaultShippingCost: 120,
+    },
+    { upsert: true, returnDocument: "after" }
+  );
+
+  // 5. Clean existing categories & products for this demo tenant
+  await Product.deleteMany({ tenantId: tenant._id });
+  await Category.deleteMany({ tenantId: tenant._id });
+
+  // 6. Seed exactly 10 categories
+  report(35, "Creating 10 categories...");
+  const targetCategories = storeConfig.categories.slice(0, 10);
+  const categoriesToInsert = targetCategories.map((c) => ({
+    name: c.en,
+    description: `${c.en} (${c.bn}) — Authentic products from ${storeConfig.name}.`,
+    image: img(c.img),
+    status: "ACTIVE",
+    tenantId: tenant._id,
+  }));
+
+  const createdCategories = await Category.insertMany(categoriesToInsert, { ordered: false });
+  report(55, "Preparing 100 products...");
+  const catIdToDocMap: Record<string, { _id: Types.ObjectId; name: string; img: string }> = {};
+  for (let i = 0; i < createdCategories.length; i++) {
+    const rawCat = targetCategories[i];
+    const doc = createdCategories[i];
+    if (rawCat && doc) {
+      catIdToDocMap[rawCat.id] = {
+        _id: doc._id as Types.ObjectId,
+        name: rawCat.en,
+        img: rawCat.img,
+      };
+    }
+  }
+
+  // 7. Seed exactly 100 products (10 per category) interleaved across categories & shuffled
+  // so Latest Arrivals, Shop, and Bestsellers never show 10 same-category products in a row.
+  const productsByCat: Record<string, typeof storeConfig.products> = {};
+  for (const prod of storeConfig.products) {
+    if (!productsByCat[prod.cat]) productsByCat[prod.cat] = [];
+    productsByCat[prod.cat]!.push(prod);
+  }
+
+  const perCategoryBuckets: any[][] = [];
+  for (const cat of targetCategories) {
+    const catInfo = catIdToDocMap[cat.id];
+    if (!catInfo) continue;
+
+    const catTemplates = productsByCat[cat.id] || [];
+    const catItems: any[] = [];
+    for (let j = 0; j < 10; j++) {
+      const template = catTemplates[j % catTemplates.length]!;
+      const discPrice = Math.max(50, Math.round(template.price));
+      const origPrice = Math.round((discPrice * 1.12) / 10) * 10;
+      const saveAmt = Math.max(0, origPrice - discPrice);
+      const sku = `${subdomain.toUpperCase().slice(0, 5)}-${cat.id.slice(0, 3).toUpperCase()}-${101 + j}`;
+      const slug = `${cat.id}-${subdomain}-${j + 1}-${Math.random().toString(36).substring(2, 7)}`;
+
+      catItems.push({
+        title: template.title,
+        slug,
+        sku,
+        shortDescription: template.desc,
+        description: `<h3>${template.title}</h3><p>${template.desc}</p><p>Curated by <strong>${storeConfig.name}</strong> for customers across Bangladesh.</p><ul><li>100% Authentic & Quality Checked</li><li>Nationwide Cash on Delivery (Inside & Outside Dhaka)</li><li>7-Day Easy Replacement & Return Policy</li></ul>`,
+        images: [img(template.img || catInfo.img), img(catInfo.img)],
+        specifications: [
+          {
+            group: "Product Details",
+            entries: [
+              { name: "Brand", value: template.brand },
+              { name: "Category", value: catInfo.name },
+              { name: "Unit", value: template.unit },
+              { name: "Delivery", value: "Inside Dhaka 24-48h, Outside Dhaka 2-4 Days" },
+            ],
+          },
+        ],
+        originalPrice: origPrice,
+        discountedPrice: discPrice,
+        saveAmount: saveAmt,
+        badgeText: j % 3 === 0 ? "Best Seller" : j % 4 === 0 ? "Popular" : "Top Pick",
+        features: [
+          "100% Authentic Bangladeshi Quality",
+          "Cash on Delivery Available",
+          "Fast Nationwide Shipping",
+          "7-Day Easy Return Policy",
+        ],
+        videos: [],
+        isAuthentic: true,
+        brand: template.brand,
+        weight: template.weight || 0.5,
+        dimensions: dim(),
+        condition: "New",
+        status: "ACTIVE",
+        unit: template.unit || "piece",
+        categoryId: catInfo._id,
+        tenantId: tenant._id,
+        stock: 35 + ((j * 7) % 60),
+        salesCount: 10 + Math.floor(Math.random() * 120),
+      });
+    }
+    // Shuffle within each category bucket
+    for (let k = catItems.length - 1; k > 0; k--) {
+      const r = Math.floor(Math.random() * (k + 1));
+      [catItems[k], catItems[r]] = [catItems[r], catItems[k]];
+    }
+    perCategoryBuckets.push(catItems);
+  }
+
+  // Round-robin across shuffled category buckets (each group of 10 has 1 from every category!)
+  const allProductsToInsert: any[] = [];
+  const baseTime = Date.now() - 100 * 60 * 1000;
+  for (let round = 0; round < 10; round++) {
+    const roundBatch: any[] = [];
+    for (const bucket of perCategoryBuckets) {
+      if (bucket[round]) roundBatch.push(bucket[round]);
+    }
+    // Shuffle category order inside each round so adjacent items are random categories
+    for (let k = roundBatch.length - 1; k > 0; k--) {
+      const r = Math.floor(Math.random() * (k + 1));
+      [roundBatch[k], roundBatch[r]] = [roundBatch[r], roundBatch[k]];
+    }
+    for (const item of roundBatch) {
+      const idx = allProductsToInsert.length;
+      const ts = new Date(baseTime + idx * 60 * 1000);
+      item.createdAt = ts;
+      item.updatedAt = ts;
+      allProductsToInsert.push(item);
+    }
+  }
+
+  report(80, "Saving 100 products to database...");
+  await Product.insertMany(allProductsToInsert, { ordered: false });
+
+  report(95, "Refreshing storefront cache...");
+  const tidStr = String(tenant._id);
+  void CacheInvalidation.invalidateStoreSettings(tidStr, [subdomain]);
+  void CacheInvalidation.invalidateStoreHomepage(tidStr);
+  void CacheInvalidation.invalidateAdminTenants();
+  report(100, `${storeConfig.name} ready!`);
+
+  return {
+    presetKey: storeConfig.presetKey,
+    themeId: activeThemeId,
+    subdomain,
+    storeName: storeConfig.name,
+    nicheLabel: storeConfig.nicheLabel,
+    tenantId: tenant._id,
+    isOnline: tenant.isOnline !== false,
+    categoriesCount: createdCategories.length,
+    productsCount: allProductsToInsert.length,
+    previewUrl: resolvePreviewUrl(subdomain),
+    demoEmail: adminEmail,
+  };
+}
+
+const getDemoStoresStatus = asyncHandler(async (req: Request, res: Response) => {
+  const themeIds = ["design-01", "design-02", "design-03", "design-04", "design-05", "design-06"];
+  const themeSubdomains = themeIds.map(
+    (tid) => DEMO_STORE_CONFIGS[tid]?.defaultSubdomain || tid
+  );
+  const showcaseSubdomains = SHOWCASE_DEMO_STORES.map((s) => s.defaultSubdomain);
+  const allSlugs = Array.from(new Set([...themeSubdomains, ...showcaseSubdomains]));
+
+  const tenants = await Tenant.find({ slug: { $in: allSlugs } })
+    .select("_id name slug isOnline status")
+    .lean();
+
+  const tenantIds = tenants.map((t) => t._id);
+  const [catCounts, prodCounts, themesDocs, globalSetting] = await Promise.all([
+    tenantIds.length > 0
+      ? Category.aggregate([
+          { $match: { tenantId: { $in: tenantIds } } },
+          { $group: { _id: "$tenantId", count: { $sum: 1 } } },
+        ])
+      : Promise.resolve([]),
+    tenantIds.length > 0
+      ? Product.aggregate([
+          { $match: { tenantId: { $in: tenantIds } } },
+          { $group: { _id: "$tenantId", count: { $sum: 1 } } },
+        ])
+      : Promise.resolve([]),
+    tenantIds.length > 0
+      ? Theme.find({ tenantId: { $in: tenantIds } }).select("tenantId themeId").lean()
+      : Promise.resolve([]),
+    GlobalSetting.findOne().select("themePreviews").lean(),
+  ]);
+
+  const tenantBySlug = new Map<string, any>();
+  for (const t of tenants) tenantBySlug.set(t.slug, t);
+
+  const catMap = new Map<string, number>();
+  for (const c of catCounts) catMap.set(String(c._id), c.count);
+
+  const prodMap = new Map<string, number>();
+  for (const p of prodCounts) prodMap.set(String(p._id), p.count);
+
+  const themeMap = new Map<string, string>();
+  for (const th of themesDocs) themeMap.set(String(th.tenantId), th.themeId);
+
+  const themePreviewStores = themeIds.map((tid) => {
+    const cfg = DEMO_STORE_CONFIGS[tid];
+    const subdomain = cfg.defaultSubdomain;
+    const t = tenantBySlug.get(subdomain);
+    const tIdStr = t ? String(t._id) : "";
+    const categoriesCount = tIdStr ? catMap.get(tIdStr) || 0 : 0;
+    const productsCount = tIdStr ? prodMap.get(tIdStr) || 0 : 0;
+    const savedPreview = (globalSetting?.themePreviews as any)?.[tid] || "";
+    const previewUrl = savedPreview || (t ? resolvePreviewUrl(subdomain) : "");
+
+    return {
+      kind: "theme",
+      themeId: tid,
+      subdomain,
+      name: t?.name || cfg.name,
+      tenantId: t?._id || null,
+      isSeeded: Boolean(t),
+      isOnline: t ? t.isOnline !== false : false,
+      categoriesCount,
+      productsCount,
+      previewUrl,
+      demoEmail: `${subdomain}@masheco.demo`,
+    };
+  });
+
+  const showcaseStores = SHOWCASE_DEMO_STORES.map((cfg) => {
+    const subdomain = cfg.defaultSubdomain;
+    const t = tenantBySlug.get(subdomain);
+    const tIdStr = t ? String(t._id) : "";
+    const categoriesCount = tIdStr ? catMap.get(tIdStr) || 0 : 0;
+    const productsCount = tIdStr ? prodMap.get(tIdStr) || 0 : 0;
+    const activeTheme = tIdStr ? themeMap.get(tIdStr) || cfg.defaultThemeId : cfg.defaultThemeId;
+
+    return {
+      kind: "showcase",
+      presetKey: cfg.presetKey,
+      themeId: activeTheme,
+      defaultThemeId: cfg.defaultThemeId,
+      subdomain,
+      name: t?.name || cfg.name,
+      nicheLabel: cfg.nicheLabel,
+      primaryColor: cfg.primaryColor,
+      description: cfg.description,
+      tenantId: t?._id || null,
+      isSeeded: Boolean(t),
+      isOnline: t ? t.isOnline !== false : false,
+      categoriesCount,
+      productsCount,
+      previewUrl: t ? resolvePreviewUrl(subdomain) : "",
+      demoEmail: `${subdomain}@masheco.demo`,
+    };
+  });
+
+  ApiResponse.sendSuccess(res, 200, "Demo stores status retrieved", {
+    stores: themePreviewStores,
+    showcaseStores,
+    themePreviews: globalSetting?.themePreviews || {},
+    demoPassword: DEMO_MANAGER_PASSWORD,
+  });
+});
+
 const generateDemoStore = asyncHandler(async (req: Request, res: Response) => {
-  const { themeId, subdomain } = req.body;
+  const { themeId, subdomain, presetKey, async: isAsync } = req.body;
+  const showcaseMatch = getShowcaseConfig(presetKey) || getShowcaseConfig(themeId);
+
+  if (showcaseMatch) {
+    const overrideThemeId = themeId && /^design-0[1-6]$/.test(themeId) ? themeId : undefined;
+
+    if (isAsync) {
+      const jobId = `seed-${showcaseMatch.presetKey}-${Date.now()}`;
+      emitSeedProgress({
+        jobId,
+        scope: "showcase_single",
+        presetKey: showcaseMatch.presetKey,
+        storeName: showcaseMatch.name,
+        percent: 5,
+        stage: `Starting ${showcaseMatch.name}...`,
+        status: "running",
+      });
+
+      setImmediate(async () => {
+        try {
+          const result = await seedShowcaseDemoStore(showcaseMatch.presetKey, {
+            customSubdomain: subdomain,
+            overrideThemeId,
+            onProgress: (percent, stage) => {
+              emitSeedProgress({
+                jobId,
+                scope: "showcase_single",
+                presetKey: showcaseMatch.presetKey,
+                storeName: showcaseMatch.name,
+                percent: Math.min(99, percent),
+                stage,
+                status: "running",
+              });
+            },
+          });
+          emitSeedProgress({
+            jobId,
+            scope: "showcase_single",
+            presetKey: showcaseMatch.presetKey,
+            storeName: result.storeName,
+            percent: 100,
+            stage: `${result.storeName} (${result.productsCount} products) seeded!`,
+            status: "done",
+          });
+        } catch (err: any) {
+          emitSeedProgress({
+            jobId,
+            scope: "showcase_single",
+            presetKey: showcaseMatch.presetKey,
+            storeName: showcaseMatch.name,
+            percent: 0,
+            stage: "Seeding failed",
+            status: "error",
+            error: err?.message || "Failed to seed showcase store",
+          });
+        }
+      });
+
+      return ApiResponse.sendSuccess(
+        res,
+        202,
+        `Seeding "${showcaseMatch.name}" started in background`,
+        { jobId, status: "started", presetKey: showcaseMatch.presetKey }
+      );
+    }
+
+    const result = await seedShowcaseDemoStore(showcaseMatch.presetKey, {
+      customSubdomain: subdomain,
+      overrideThemeId,
+    });
+    return ApiResponse.sendSuccess(
+      res,
+      201,
+      `Showcase demo store "${result.storeName}" (${result.categoriesCount} categories, ${result.productsCount} products) generated successfully!`,
+      result
+    );
+  }
+
   if (!themeId) {
     return ApiResponse.sendError(
       res,
       400,
-      "Theme ID is required (e.g. 'design-01')",
+      "Theme ID or Preset Key is required (e.g. 'design-01' or 'organic-bazar')",
     );
   }
 
@@ -1007,7 +1510,7 @@ const generateAllDemoStores = asyncHandler(
       "design-06",
     ];
 
-    // Seed all 5 demo stores concurrently for ultra-fast response
+    // Seed all 6 theme demo stores concurrently
     const results = await Promise.all(
       themes.map((themeId) => seedSingleDemoStore(themeId)),
     );
@@ -1017,7 +1520,7 @@ const generateAllDemoStores = asyncHandler(
     ApiResponse.sendSuccess(
       res,
       201,
-      "All 5 demo stores seeded and preview links configured successfully!",
+      "All 6 theme demo stores seeded and preview links configured successfully!",
       {
         stores: results,
         themePreviews: globalSetting?.themePreviews || {},
@@ -1026,12 +1529,135 @@ const generateAllDemoStores = asyncHandler(
   },
 );
 
+const generateAllShowcaseStores = asyncHandler(async (req: Request, res: Response) => {
+  const { async: isAsync } = req.body || {};
+
+  if (isAsync) {
+    const totalStores = SHOWCASE_DEMO_STORES.length;
+    const jobId = `seed-all-showcase-${Date.now()}`;
+
+    emitSeedProgress({
+      jobId,
+      scope: "showcase_all",
+      completedStores: 0,
+      totalStores,
+      percent: 2,
+      stage: `Starting 0/${totalStores} showcase stores...`,
+      status: "running",
+    });
+
+    setImmediate(async () => {
+      try {
+        let completedStores = 0;
+        const concurrency = 3;
+        for (let i = 0; i < SHOWCASE_DEMO_STORES.length; i += concurrency) {
+          const batch = SHOWCASE_DEMO_STORES.slice(i, i + concurrency);
+          await Promise.all(
+            batch.map(async (cfg) => {
+              await seedShowcaseDemoStore(cfg.presetKey);
+              completedStores += 1;
+              const percent = Math.min(99, Math.round((completedStores / totalStores) * 100));
+              emitSeedProgress({
+                jobId,
+                scope: "showcase_all",
+                presetKey: cfg.presetKey,
+                storeName: cfg.name,
+                completedStores,
+                totalStores,
+                percent,
+                stage: `Seeded ${cfg.name} (${completedStores}/${totalStores})`,
+                status: "running",
+              });
+            })
+          );
+        }
+
+        emitSeedProgress({
+          jobId,
+          scope: "showcase_all",
+          completedStores: totalStores,
+          totalStores,
+          percent: 100,
+          stage: `All ${totalStores} showcase stores seeded (1,400 products)!`,
+          status: "done",
+        });
+      } catch (err: any) {
+        emitSeedProgress({
+          jobId,
+          scope: "showcase_all",
+          percent: 0,
+          stage: "Bulk seeding failed",
+          status: "error",
+          error: err?.message || "Failed to seed all showcase stores",
+        });
+      }
+    });
+
+    return ApiResponse.sendSuccess(
+      res,
+      202,
+      `Seeding all ${totalStores} showcase stores started in background`,
+      { jobId, status: "started", totalStores }
+    );
+  }
+
+  const results = await Promise.all(
+    SHOWCASE_DEMO_STORES.map((cfg) => seedShowcaseDemoStore(cfg.presetKey))
+  );
+
+  ApiResponse.sendSuccess(
+    res,
+    201,
+    `All ${results.length} Bangladesh client showcase stores (10 categories & 100 products each) seeded successfully!`,
+    {
+      stores: results,
+      demoPassword: DEMO_MANAGER_PASSWORD,
+    }
+  );
+});
+
+const updateDemoStoreSettings = asyncHandler(async (req: Request, res: Response) => {
+  const { presetKey, subdomain, themeId, isOnline } = req.body;
+  const showcaseMatch = getShowcaseConfig(presetKey);
+  const targetSlug = (subdomain || showcaseMatch?.defaultSubdomain || "").toLowerCase().trim();
+
+  if (!targetSlug) {
+    return ApiResponse.sendError(res, 400, "Subdomain or presetKey is required.");
+  }
+
+  const tenant = await Tenant.findOne({ slug: targetSlug });
+  if (!tenant) {
+    return ApiResponse.sendError(res, 404, `Demo store "${targetSlug}" is not seeded yet.`);
+  }
+
+  if (typeof isOnline === "boolean") {
+    tenant.isOnline = isOnline;
+    await tenant.save();
+  }
+
+  if (themeId && /^design-0[1-6]$/.test(themeId)) {
+    await Theme.updateOne({ tenantId: tenant._id }, { $set: { themeId } });
+  }
+
+  const tidStr = String(tenant._id);
+  void CacheInvalidation.invalidateStoreSettings(tidStr, [targetSlug]);
+  void CacheInvalidation.invalidateStoreHomepage(tidStr);
+  void CacheInvalidation.invalidateAdminTenants();
+
+  ApiResponse.sendSuccess(res, 200, "Demo store settings updated successfully!", {
+    subdomain: targetSlug,
+    isOnline: tenant.isOnline !== false,
+    themeId: themeId || undefined,
+  });
+});
+
 async function deleteSingleDemoStore(
   themeId: string,
   customSubdomain?: string,
 ) {
+  const showcaseMatch = getShowcaseConfig(themeId);
   const storeConfig =
-    DEMO_STORE_CONFIGS[themeId] || DEMO_STORE_CONFIGS["design-01"];
+    showcaseMatch || DEMO_STORE_CONFIGS[themeId] || DEMO_STORE_CONFIGS["design-01"];
   const subdomain = (customSubdomain || storeConfig.defaultSubdomain)
     .toLowerCase()
     .trim();
@@ -1052,17 +1678,25 @@ async function deleteSingleDemoStore(
 
     productsDeleted = prodRes.deletedCount;
     categoriesDeleted = catRes.deletedCount;
+
+    const tidStr = String(tenant._id);
+    void CacheInvalidation.invalidateStoreSettings(tidStr, [subdomain]);
+    void CacheInvalidation.invalidateStoreHomepage(tidStr);
+    void CacheInvalidation.invalidateAdminTenants();
   }
 
-  // Clear GlobalSetting theme preview link
-  const globalSetting = await GlobalSetting.findOne();
-  if (globalSetting && globalSetting.themePreviews) {
-    globalSetting.themePreviews[themeId] = "";
-    await globalSetting.save();
+  // Clear GlobalSetting theme preview link for theme preview stores
+  if (!showcaseMatch) {
+    const globalSetting = await GlobalSetting.findOne();
+    if (globalSetting && globalSetting.themePreviews) {
+      globalSetting.themePreviews[themeId] = "";
+      await globalSetting.save();
+    }
   }
 
   return {
     themeId,
+    presetKey: showcaseMatch?.presetKey,
     subdomain,
     deleted: Boolean(tenant),
     productsDeleted,
@@ -1071,21 +1705,37 @@ async function deleteSingleDemoStore(
 }
 
 const deleteDemoStore = asyncHandler(async (req: Request, res: Response) => {
-  const { themeId, subdomain } = req.body;
-  if (!themeId) {
+  const { themeId, subdomain, presetKey } = req.body;
+  const key = presetKey || themeId;
+  if (!key && !subdomain) {
     return ApiResponse.sendError(
       res,
       400,
-      "Theme ID is required (e.g. 'design-01')",
+      "Theme ID or presetKey is required (e.g. 'design-01' or 'organic-bazar')",
     );
   }
 
-  const result = await deleteSingleDemoStore(themeId, subdomain);
+  const result = await deleteSingleDemoStore(key, subdomain);
   ApiResponse.sendSuccess(
     res,
     200,
-    `Demo store for ${themeId} deleted successfully!`,
+    `Demo store "${result.subdomain}" deleted successfully!`,
     result,
+  );
+});
+
+const deleteAllShowcaseStores = asyncHandler(async (req: Request, res: Response) => {
+  const results = [];
+  for (const cfg of SHOWCASE_DEMO_STORES) {
+    const resStore = await deleteSingleDemoStore(cfg.presetKey);
+    results.push(resStore);
+  }
+
+  ApiResponse.sendSuccess(
+    res,
+    200,
+    "All Bangladesh client showcase demo stores deleted successfully!",
+    { stores: results }
   );
 });
 
@@ -1135,8 +1785,12 @@ const clearSeedData = asyncHandler(async (req: Request, res: Response) => {
 export const SeedController = {
   seedDemoData,
   clearSeedData,
+  getDemoStoresStatus,
   generateDemoStore,
   generateAllDemoStores,
+  generateAllShowcaseStores,
+  updateDemoStoreSettings,
   deleteDemoStore,
   deleteAllDemoStores,
+  deleteAllShowcaseStores,
 };

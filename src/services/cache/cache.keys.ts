@@ -86,6 +86,8 @@ export const CacheKeys = {
     `store:${sanitizeSegment(storeId)}:products:v${ver}:bestsellers:${limit}`,
   storeNewArrivals: (storeId: string, ver: number, limit: number) =>
     `store:${sanitizeSegment(storeId)}:products:v${ver}:new-arrivals:${limit}`,
+  storeJustForYou: (storeId: string, ver: number, limit: number) =>
+    `store:${sanitizeSegment(storeId)}:products:v${ver}:just-for-you:${limit}`,
   storeBrands: (storeId: string, ver: number, categoryId?: string) =>
     `store:${sanitizeSegment(storeId)}:products:v${ver}:brands:${sanitizeSegment(categoryId || 'all')}`,
   storeProductById: (storeId: string, productId: string) =>
