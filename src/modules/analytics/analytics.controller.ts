@@ -902,6 +902,11 @@ const getAdminMerchantTimeline = asyncHandler(async (req: Request, res: Response
   ApiResponse.sendSuccess(res, 200, 'Merchant timeline retrieved', result);
 });
 
+const getAdminSalesOverview = asyncHandler(async (req: Request, res: Response) => {
+  const result = await AnalyticsService.getAdminSalesOverview(req.query);
+  ApiResponse.sendSuccess(res, 200, 'Platform sales & revenue overview retrieved', result);
+});
+
 export const AnalyticsController = {
   recordVisit,
   getDashboardStats,
@@ -918,4 +923,5 @@ export const AnalyticsController = {
   getAdminMerchantDetails,
   getAdminMerchantProducts,
   getAdminMerchantTimeline,
+  getAdminSalesOverview,
 };

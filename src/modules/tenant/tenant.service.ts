@@ -127,7 +127,7 @@ const getAllTenants = async (
   query: any,
 ): Promise<{ data: any[]; meta: any }> => {
   const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
-  const { search, sortBy, sortOrder } = query || {};
+  const { search, sortBy, sortOrder, storeType = 'all', statusFilter = 'all' } = query || {};
 
   const ver = await CacheService.getVersion(CacheKeys.adminTenantsVersion());
   const cacheKey = CacheKeys.adminTenantsList(ver, {
@@ -136,12 +136,53 @@ const getAllTenants = async (
     search: typeof search === 'string' ? search.trim().toLowerCase() : '',
     sortBy: sortBy || 'createdAt',
     sortOrder: sortOrder || 'desc',
+    storeType: String(storeType),
+    statusFilter: String(statusFilter),
   });
 
   const { value } = await CacheService.getOrSet(
     cacheKey,
     async () => {
       const filter: any = {};
+      if (storeType === 'real') {
+        filter.isPlatformDemo = { $ne: true };
+      } else if (storeType === 'demo') {
+        filter.isPlatformDemo = true;
+      }
+
+      if (statusFilter === 'online') {
+        filter.isOnline = true;
+      } else if (statusFilter === 'offline') {
+        filter.isOnline = false;
+      } else if (statusFilter === 'suspended') {
+        filter.status = { $ne: 'active' };
+      } else if (['expired', 'active_plan', 'trial', 'paid'].includes(statusFilter)) {
+        const now = new Date();
+        const latestSubs = await Subscription.aggregate([
+          { $sort: { createdAt: -1 } },
+          {
+            $group: {
+              _id: '$tenantId',
+              status: { $first: '$status' },
+              isTrial: { $first: '$isTrial' },
+              endDate: { $first: '$endDate' },
+            },
+          },
+        ]);
+        const matchingIds = latestSubs
+          .filter((sub: any) => {
+            const isExpired = sub.status === 'expired' || (sub.endDate && new Date(sub.endDate) < now);
+            const isActive = sub.status === 'active' && (!sub.endDate || new Date(sub.endDate) >= now);
+            if (statusFilter === 'expired') return isExpired;
+            if (statusFilter === 'active_plan') return isActive;
+            if (statusFilter === 'trial') return sub.isTrial === true;
+            if (statusFilter === 'paid') return sub.isTrial === false && isActive;
+            return true;
+          })
+          .map((sub: any) => sub._id);
+        filter._id = { $in: matchingIds };
+      }
+
       if (search) {
         const trimmedSearch = String(search).trim();
         filter.$or = [

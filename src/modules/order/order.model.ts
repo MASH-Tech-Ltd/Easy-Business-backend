@@ -67,6 +67,7 @@ const orderSchema = new Schema<IOrder>(
 orderSchema.index({ tenantId: 1, createdAt: -1 });
 orderSchema.index({ tenantId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ tenantId: 1, orderSourceType: 1, createdAt: -1 });
+orderSchema.index({ createdAt: -1, status: 1, tenantId: 1 });
 orderSchema.index({ customerPhone: 1 });
 orderSchema.index({ status: 1, confirmedAt: 1, updatedAt: 1 });
 

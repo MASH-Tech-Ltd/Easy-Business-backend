@@ -1,6 +1,8 @@
 import { Types } from 'mongoose';
 import { Tenant } from '../tenant/tenant.model';
 import { Product } from '../product/product.model';
+import { Order } from '../order/order.model';
+import { Subscription } from '../subscription/subscription.model';
 import {
   ProductDailyAnalytics,
   StoreDailyAnalytics,
@@ -981,6 +983,315 @@ const getAdminMerchants = async (query: any) => {
   };
 };
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Super Admin: Platform-Wide Sales, GMV & Revenue Overview (Single-Pass $facet)
+// ─────────────────────────────────────────────────────────────────────────────
+const resolveSalesDateRange = (query: any) => {
+  const now = new Date();
+  const period = String(query?.period || 'this_month').toLowerCase().trim();
+
+  if (period === 'all') {
+    return {
+      startDate: new Date(2020, 0, 1, 0, 0, 0, 0),
+      endDate: now,
+      groupByMonth: true,
+    };
+  }
+
+  if (period === 'month_year') {
+    const year = Number(query?.year) || now.getFullYear();
+    const monthParam = String(query?.month || 'all').toLowerCase();
+    if (monthParam === 'all') {
+      return {
+        startDate: new Date(year, 0, 1, 0, 0, 0, 0),
+        endDate: new Date(year, 11, 31, 23, 59, 59, 999),
+        groupByMonth: true,
+      };
+    }
+    const monthIdx = Math.max(0, Math.min(11, Number(monthParam) - 1));
+    return {
+      startDate: new Date(year, monthIdx, 1, 0, 0, 0, 0),
+      endDate: new Date(year, monthIdx + 1, 0, 23, 59, 59, 999),
+      groupByMonth: false,
+    };
+  }
+
+  if (period === 'this_year') {
+    return {
+      startDate: new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0),
+      endDate: new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999),
+      groupByMonth: true,
+    };
+  }
+
+  const { startDate, endDate } = getDateRange(period, query?.startDate, query?.endDate);
+  const diffDays = (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24);
+  return {
+    startDate,
+    endDate,
+    groupByMonth: diffDays > 45,
+  };
+};
+
+const getAdminSalesOverview = async (query: any = {}) => {
+  const { page, limit, skip } = paginationHelper(query?.page, query?.limit);
+  const {
+    storeType = 'real',
+    search = '',
+    sortBy = 'totalSales',
+    sortOrder = 'desc',
+  } = query || {};
+
+  const { startDate, endDate, groupByMonth } = resolveSalesDateRange(query);
+
+  // 1. Resolve matching tenants (real vs demo vs all, plus optional search)
+  const tenantFilter: any = {};
+  if (storeType === 'real') {
+    tenantFilter.isPlatformDemo = { $ne: true };
+  } else if (storeType === 'demo') {
+    tenantFilter.isPlatformDemo = true;
+  }
+  if (search && typeof search === 'string' && search.trim()) {
+    const regex = { $regex: search.trim(), $options: 'i' };
+    tenantFilter.$or = [{ name: regex }, { slug: regex }, { domain: regex }];
+  }
+
+  const matchingTenants = await Tenant.find(tenantFilter)
+    .select('_id name slug domain logo isOnline isPlatformDemo')
+    .lean();
+
+  const tenantMap = new Map<string, any>();
+  const targetTenantIds: Types.ObjectId[] = [];
+  for (const t of matchingTenants) {
+    tenantMap.set(String(t._id), t);
+    targetTenantIds.push(t._id as Types.ObjectId);
+  }
+
+  const sortFieldMap: Record<string, string> = {
+    totalSales: 'totalSales',
+    deliveredSales: 'deliveredSales',
+    orderCount: 'orderCount',
+    avgOrderValue: 'avgOrderValue',
+  };
+  const activeSortField = sortFieldMap[sortBy] || 'totalSales';
+  const sortDir = sortOrder === 'asc' ? 1 : -1;
+  const dateFormat = groupByMonth ? '%Y-%m' : '%Y-%m-%d';
+
+  const orderMatch: any = {
+    tenantId: { $in: targetTenantIds },
+    createdAt: { $gte: startDate, $lte: endDate },
+  };
+
+  const subMatch: any = {
+    tenantId: { $in: targetTenantIds },
+    isTrial: { $ne: true },
+    createdAt: { $gte: startDate, $lte: endDate },
+  };
+
+  const [orderFacetResult, subscriptionsInPeriod] = await Promise.all([
+    targetTenantIds.length > 0
+      ? Order.aggregate([
+          { $match: orderMatch },
+          {
+            $facet: {
+              summary: [
+                {
+                  $group: {
+                    _id: null,
+                    totalOrders: { $sum: 1 },
+                    grossOrderValue: { $sum: '$totalPrice' },
+                    totalSell: {
+                      $sum: {
+                        $cond: [{ $not: [{ $in: ['$status', ['cancelled', 'returned']] }] }, '$totalPrice', 0],
+                      },
+                    },
+                    deliveredSell: {
+                      $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$totalPrice', 0] },
+                    },
+                    deliveredOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, 1, 0] },
+                    },
+                    pendingOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] },
+                    },
+                    confirmedOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'confirmed'] }, 1, 0] },
+                    },
+                    shippedOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'shipped'] }, 1, 0] },
+                    },
+                    cancelledOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0] },
+                    },
+                    returnedOrders: {
+                      $sum: { $cond: [{ $eq: ['$status', 'returned'] }, 1, 0] },
+                    },
+                    storefrontOrders: {
+                      $sum: { $cond: [{ $ne: ['$orderSourceType', 'manual'] }, 1, 0] },
+                    },
+                    manualOrders: {
+                      $sum: { $cond: [{ $eq: ['$orderSourceType', 'manual'] }, 1, 0] },
+                    },
+                  },
+                },
+              ],
+              timeline: [
+                {
+                  $group: {
+                    _id: { $dateToString: { format: dateFormat, date: '$createdAt' } },
+                    orders: { $sum: 1 },
+                    totalSell: {
+                      $sum: {
+                        $cond: [{ $not: [{ $in: ['$status', ['cancelled', 'returned']] }] }, '$totalPrice', 0],
+                      },
+                    },
+                    deliveredSell: {
+                      $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$totalPrice', 0] },
+                    },
+                  },
+                },
+                { $sort: { _id: 1 } },
+                {
+                  $project: {
+                    _id: 0,
+                    date: '$_id',
+                    orders: 1,
+                    totalSell: 1,
+                    deliveredSell: 1,
+                  },
+                },
+              ],
+              statusBreakdown: [
+                {
+                  $group: {
+                    _id: '$status',
+                    count: { $sum: 1 },
+                    amount: { $sum: '$totalPrice' },
+                  },
+                },
+                { $project: { _id: 0, status: '$_id', count: 1, amount: 1 } },
+              ],
+              topMerchants: [
+                {
+                  $group: {
+                    _id: '$tenantId',
+                    orderCount: { $sum: 1 },
+                    totalSales: {
+                      $sum: {
+                        $cond: [{ $not: [{ $in: ['$status', ['cancelled', 'returned']] }] }, '$totalPrice', 0],
+                      },
+                    },
+                    deliveredSales: {
+                      $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$totalPrice', 0] },
+                    },
+                    deliveredCount: {
+                      $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, 1, 0] },
+                    },
+                    cancelledCount: {
+                      $sum: { $cond: [{ $in: ['$status', ['cancelled', 'returned']] }, 1, 0] },
+                    },
+                  },
+                },
+                {
+                  $addFields: {
+                    avgOrderValue: {
+                      $cond: [{ $gt: ['$orderCount', 0] }, { $divide: ['$totalSales', '$orderCount'] }, 0],
+                    },
+                  },
+                },
+                { $sort: { [activeSortField]: sortDir, orderCount: -1 } },
+                { $skip: skip },
+                { $limit: limit },
+              ],
+              topMerchantsTotal: [
+                { $group: { _id: '$tenantId' } },
+                { $count: 'total' },
+              ],
+            },
+          },
+        ])
+      : Promise.resolve([]),
+    targetTenantIds.length > 0
+      ? Subscription.find(subMatch)
+          .select('packageId status')
+          .populate('packageId', 'price')
+          .lean()
+      : Promise.resolve([]),
+  ]);
+
+  const facet = orderFacetResult[0] || {};
+  const rawSummary = facet.summary?.[0] || {
+    totalOrders: 0,
+    grossOrderValue: 0,
+    totalSell: 0,
+    deliveredSell: 0,
+    deliveredOrders: 0,
+    pendingOrders: 0,
+    confirmedOrders: 0,
+    shippedOrders: 0,
+    cancelledOrders: 0,
+    returnedOrders: 0,
+    storefrontOrders: 0,
+    manualOrders: 0,
+  };
+
+  const validOrderCount = Math.max(0, rawSummary.totalOrders - rawSummary.cancelledOrders - rawSummary.returnedOrders);
+  const avgOrderValue = validOrderCount > 0 ? Math.round(rawSummary.totalSell / validOrderCount) : 0;
+
+  let platformSubscriptionRevenue = 0;
+  for (const sub of subscriptionsInPeriod as any[]) {
+    if (sub?.packageId?.price) {
+      platformSubscriptionRevenue += Number(sub.packageId.price) || 0;
+    }
+  }
+
+  const topMerchants = (facet.topMerchants || []).map((row: any) => {
+    const t = tenantMap.get(String(row._id));
+    return {
+      tenantId: String(row._id),
+      name: t?.name || 'Unknown Store',
+      slug: t?.slug || '',
+      domain: t?.domain || '',
+      logo: t?.logo || null,
+      isOnline: t?.isOnline !== false,
+      isPlatformDemo: Boolean(t?.isPlatformDemo),
+      orderCount: row.orderCount || 0,
+      deliveredCount: row.deliveredCount || 0,
+      cancelledCount: row.cancelledCount || 0,
+      totalSales: Math.round(row.totalSales || 0),
+      deliveredSales: Math.round(row.deliveredSales || 0),
+      avgOrderValue: Math.round(row.avgOrderValue || 0),
+    };
+  });
+
+  const totalMerchantsWithSales = facet.topMerchantsTotal?.[0]?.total || 0;
+
+  return {
+    summary: {
+      ...rawSummary,
+      avgOrderValue,
+      platformSubscriptionRevenue: Math.round(platformSubscriptionRevenue),
+      paidSubscriptionsCount: subscriptionsInPeriod.length,
+      activeSellingMerchants: totalMerchantsWithSales,
+      totalMatchedStores: targetTenantIds.length,
+      fulfillmentRate:
+        rawSummary.totalOrders > 0
+          ? Number(((rawSummary.deliveredOrders / rawSummary.totalOrders) * 100).toFixed(1))
+          : 0,
+    },
+    timeline: facet.timeline || [],
+    statusBreakdown: facet.statusBreakdown || [],
+    topMerchants,
+    meta: {
+      page,
+      limit,
+      total: totalMerchantsWithSales,
+      totalPages: Math.ceil(totalMerchantsWithSales / limit) || 1,
+      groupBy: groupByMonth ? 'month' : 'day',
+    },
+  };
+};
+
 export const AnalyticsService = {
   trackEvents,
   getMerchantOverview,
@@ -989,4 +1300,5 @@ export const AnalyticsService = {
   getMerchantProducts,
   getAdminOverview,
   getAdminMerchants,
+  getAdminSalesOverview,
 };

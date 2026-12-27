@@ -124,5 +124,16 @@ router.get(
 router.get('/admin/merchant/:tenantId', authMiddleware('super_admin'), dashboardLimiter, AnalyticsController.getAdminMerchantDetails);
 router.get('/admin/merchant/:tenantId/products', authMiddleware('super_admin'), dashboardLimiter, AnalyticsController.getAdminMerchantProducts);
 router.get('/admin/merchant/:tenantId/timeline', authMiddleware('super_admin'), dashboardLimiter, AnalyticsController.getAdminMerchantTimeline);
+router.get(
+  '/admin/sales-overview',
+  authMiddleware('super_admin'),
+  dashboardLimiter,
+  cacheResponse({
+    group: 'admin_dashboard',
+    ttlSeconds: CACHE_TTL.DASHBOARD,
+    keyBuilder: (req) => `admin:sales-overview:${hashObject(req.query)}`,
+  }),
+  AnalyticsController.getAdminSalesOverview
+);
 
 export const AnalyticsRoutes = router;
