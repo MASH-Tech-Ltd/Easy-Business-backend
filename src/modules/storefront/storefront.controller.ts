@@ -441,6 +441,7 @@ const getProducts = asyncHandler(async (req: Request, res: Response) => {
         else if (sort === "price_desc") secondarySort = { discountedPrice: -1 };
         else if (sort === "newest") secondarySort = { createdAt: -1 };
         else if (sort === "discount_desc") secondarySort = { saveAmount: -1 };
+        else if (sort === "bestselling") secondarySort = { salesCount: -1, createdAt: -1 };
         else if (sort === "brand") secondarySort = { brand: 1 };
 
         const pipeline: any[] = [
