@@ -6,7 +6,7 @@ const categorySchema = new Schema<ICategory>(
   {
     name: { type: String, required: true },
     slug: { type: String },
-    description: { type: String },
+    description: { type: String, maxlength: [99, 'Description cannot exceed 99 characters'] },
     image: {
       public_id: { type: String },
       secure_url: { type: String },

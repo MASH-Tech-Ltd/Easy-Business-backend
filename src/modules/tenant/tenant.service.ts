@@ -151,7 +151,8 @@ const getAllTenants = async (
         ];
       }
 
-      const sortCondition: any = {};
+      // Keep real merchant stores at the top (latest) and place Platform Demo stores after them
+      const sortCondition: any = { isPlatformDemo: 1 };
       if (sortBy) {
         sortCondition[sortBy] = sortOrder === "asc" ? 1 : -1;
       } else {
