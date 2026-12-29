@@ -28,10 +28,10 @@ export const redisConfig = {
 
   ttl: {
     default: parsePositiveInt(process.env.CACHE_DEFAULT_TTL, 300),
-    productListing: parsePositiveInt(process.env.CACHE_PRODUCT_TTL, 300),
-    productDetail: parsePositiveInt(process.env.CACHE_PRODUCT_DETAIL_TTL, 1800),
-    productFeatured: parsePositiveInt(process.env.CACHE_PRODUCT_FEATURED_TTL, 300),
-    productSearch: parsePositiveInt(process.env.CACHE_PRODUCT_SEARCH_TTL, 60),
+    productListing: parsePositiveInt(process.env.CACHE_PRODUCT_TTL, 900),
+    productDetail: parsePositiveInt(process.env.CACHE_PRODUCT_DETAIL_TTL, 3600),
+    productFeatured: parsePositiveInt(process.env.CACHE_PRODUCT_FEATURED_TTL, 900),
+    productSearch: parsePositiveInt(process.env.CACHE_PRODUCT_SEARCH_TTL, 300),
     categoryAll: parsePositiveInt(process.env.CACHE_CATEGORY_TTL, 900),
     categoryDetail: parsePositiveInt(process.env.CACHE_CATEGORY_DETAIL_TTL, 600),
     categoryCounts: parsePositiveInt(process.env.CACHE_CATEGORY_COUNTS_TTL, 120),

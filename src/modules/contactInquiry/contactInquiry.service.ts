@@ -2,6 +2,7 @@ import { ContactInquiry } from './contactInquiry.model';
 import { IContactInquiry } from './contactInquiry.interface';
 import { getIO } from '../../socket';
 import { User } from '../auth/auth.model';
+import { CacheService } from '../../services/cache/cache.service';
 
 // Detect marketing source based on UTM params, click IDs, or explicit source
 const detectSource = (data: Partial<IContactInquiry>): string => {
@@ -150,74 +151,91 @@ const getAllInquiries = async (filterParams: IGetAllInquiriesFilter = {}) => {
 };
 
 const getInquiryStats = async () => {
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfWeek = new Date(startOfToday);
-  startOfWeek.setDate(startOfToday.getDate() - startOfToday.getDay());
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const { value } = await CacheService.getOrSet(
+    'contact:inquiries:stats:v1',
+    async () => {
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const startOfWeek = new Date(startOfToday);
+      startOfWeek.setDate(startOfToday.getDate() - startOfToday.getDay());
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-  const [
-    totalLeads,
-    pendingLeads,
-    contactedLeads,
-    resolvedLeads,
-    todayLeads,
-    thisWeekLeads,
-    thisMonthLeads,
-    facebookLeads,
-    googleLeads,
-    directLeads,
-    topicAgg,
-  ] = await Promise.all([
-    ContactInquiry.countDocuments(),
-    ContactInquiry.countDocuments({ status: 'pending' }),
-    ContactInquiry.countDocuments({ status: 'contacted' }),
-    ContactInquiry.countDocuments({ status: 'resolved' }),
-    ContactInquiry.countDocuments({ createdAt: { $gte: startOfToday } }),
-    ContactInquiry.countDocuments({ createdAt: { $gte: startOfWeek } }),
-    ContactInquiry.countDocuments({ createdAt: { $gte: startOfMonth } }),
-    ContactInquiry.countDocuments({
-      $or: [
-        { source: 'facebook' },
-        { utmSource: { $regex: /facebook|fb|ig|instagram/i } },
-        { fbclid: { $exists: true, $ne: '' } },
-      ],
-    }),
-    ContactInquiry.countDocuments({
-      $or: [
-        { source: 'google' },
-        { utmSource: { $regex: /google|adwords/i } },
-        { gclid: { $exists: true, $ne: '' } },
-      ],
-    }),
-    ContactInquiry.countDocuments({
-      $and: [
-        { source: { $nin: ['facebook', 'google'] } },
-        { utmSource: { $not: /facebook|fb|ig|instagram|google|adwords/i } },
-        { fbclid: { $in: ['', null] } },
-        { gclid: { $in: ['', null] } },
-      ],
-    }),
-    ContactInquiry.aggregate([
-      { $group: { _id: '$topic', count: { $sum: 1 } } },
-      { $sort: { count: -1 } },
-      { $limit: 8 },
-    ]),
-  ]);
+      const [agg] = await ContactInquiry.aggregate([
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalLeads: { $sum: 1 },
+                  pendingLeads: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+                  contactedLeads: { $sum: { $cond: [{ $eq: ['$status', 'contacted'] }, 1, 0] } },
+                  resolvedLeads: { $sum: { $cond: [{ $eq: ['$status', 'resolved'] }, 1, 0] } },
+                  todayLeads: { $sum: { $cond: [{ $gte: ['$createdAt', startOfToday] }, 1, 0] } },
+                  thisWeekLeads: { $sum: { $cond: [{ $gte: ['$createdAt', startOfWeek] }, 1, 0] } },
+                  thisMonthLeads: { $sum: { $cond: [{ $gte: ['$createdAt', startOfMonth] }, 1, 0] } },
+                },
+              },
+            ],
+            facebook: [
+              {
+                $match: {
+                  $or: [
+                    { source: 'facebook' },
+                    { utmSource: { $regex: /facebook|fb|ig|instagram/i } },
+                    { fbclid: { $exists: true, $ne: '' } },
+                  ],
+                },
+              },
+              { $count: 'count' },
+            ],
+            google: [
+              {
+                $match: {
+                  $or: [
+                    { source: 'google' },
+                    { utmSource: { $regex: /google|adwords/i } },
+                    { gclid: { $exists: true, $ne: '' } },
+                  ],
+                },
+              },
+              { $count: 'count' },
+            ],
+            topicBreakdown: [
+              { $group: { _id: '$topic', count: { $sum: 1 } } },
+              { $sort: { count: -1 } },
+              { $limit: 8 },
+            ],
+          },
+        },
+      ]);
 
-  return {
-    totalLeads,
-    pendingLeads,
-    contactedLeads,
-    resolvedLeads,
-    todayLeads,
-    thisWeekLeads,
-    thisMonthLeads,
-    facebookLeads,
-    googleLeads,
-    directLeads,
-    topicBreakdown: topicAgg.map(t => ({ topic: t._id, count: t.count })),
-  };
+      const t = agg?.totals?.[0] || {};
+      const totalLeads = t.totalLeads || 0;
+      const facebookLeads = agg?.facebook?.[0]?.count || 0;
+      const googleLeads = agg?.google?.[0]?.count || 0;
+
+      return {
+        totalLeads,
+        pendingLeads: t.pendingLeads || 0,
+        contactedLeads: t.contactedLeads || 0,
+        resolvedLeads: t.resolvedLeads || 0,
+        todayLeads: t.todayLeads || 0,
+        thisWeekLeads: t.thisWeekLeads || 0,
+        thisMonthLeads: t.thisMonthLeads || 0,
+        facebookLeads,
+        googleLeads,
+        directLeads: Math.max(0, totalLeads - facebookLeads - googleLeads),
+        topicBreakdown: (agg?.topicBreakdown || []).map((item: any) => ({
+          topic: item._id,
+          count: item.count,
+        })),
+      };
+    },
+    { ttlSeconds: 60 }
+  );
+
+  return value;
 };
 
 const updateInquiryStatus = async (

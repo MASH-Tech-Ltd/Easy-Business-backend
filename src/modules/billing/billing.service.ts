@@ -742,20 +742,20 @@ const sendPaymentConfirmationEmail = async (id: string) => {
     adminFeedback: submission.adminFeedback,
   });
 
-  await sendEmail(
-    recipientEmail,
-    `পেমেন্ট নিশ্চিতকরণ: ${storeName} - ৳${submission.amount} অনুমোদিত হয়েছে (MASH ECO)`,
-    emailHtml
-  );
-
   submission.confirmationEmailSentCount = (submission.confirmationEmailSentCount || 0) + 1;
   submission.lastConfirmationEmailSentAt = new Date();
   await submission.save();
 
-  try {
-    const io = require('../../socket').getIO();
-    io.emit('refresh_subscriptions');
-  } catch (error) {}
+  const emailSubject = `পেমেন্ট নিশ্চিতকরণ: ${storeName} - ৳${submission.amount} অনুমোদিত হয়েছে (MASH ECO)`;
+  setImmediate(() => {
+    sendEmail(recipientEmail, emailSubject, emailHtml).catch((err: any) => {
+      console.error('Background payment confirmation email failed:', err?.message || err);
+    });
+    try {
+      const io = require('../../socket').getIO();
+      io.emit('refresh_subscriptions');
+    } catch {}
+  });
 
   return {
     success: true,

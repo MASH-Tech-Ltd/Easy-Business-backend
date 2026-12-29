@@ -1,5 +1,6 @@
 import { Types } from "mongoose";
 import { SupportTicket } from "./support.model";
+import { CacheService } from "../../services/cache/cache.service";
 
 export const supportService = {
   async notifyListUpdate(merchantId?: string) {
@@ -98,86 +99,95 @@ export const supportService = {
   },
 
   async getAllTickets(search = "", page = 1, limit = 10, timeFilter = "all") {
-    const query: any = {};
+    const cacheKey = `support:all_tickets:${timeFilter}:${page}:${limit}:${search.trim().toLowerCase()}`;
+    const { value } = await CacheService.getOrSet(
+      cacheKey,
+      async () => {
+        const query: any = {};
 
-    // Apply time filter
-    if (timeFilter && timeFilter !== "all") {
-      const now = new Date();
-      if (timeFilter === "weekly") {
-        const lastWeek = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        query.createdAt = { $gte: lastWeek };
-      } else if (timeFilter === "monthly") {
-        const lastMonth = new Date(
-          now.getFullYear(),
-          now.getMonth() - 1,
-          now.getDate(),
-        );
-        query.createdAt = { $gte: lastMonth };
-      } else if (timeFilter === "yearly") {
-        const lastYear = new Date(
-          now.getFullYear() - 1,
-          now.getMonth(),
-          now.getDate(),
-        );
-        query.createdAt = { $gte: lastYear };
-      }
-    }
+        // Apply time filter
+        if (timeFilter && timeFilter !== "all") {
+          const now = new Date();
+          if (timeFilter === "weekly") {
+            const lastWeek = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+            query.createdAt = { $gte: lastWeek };
+          } else if (timeFilter === "monthly") {
+            const lastMonth = new Date(
+              now.getFullYear(),
+              now.getMonth() - 1,
+              now.getDate(),
+            );
+            query.createdAt = { $gte: lastMonth };
+          } else if (timeFilter === "yearly") {
+            const lastYear = new Date(
+              now.getFullYear() - 1,
+              now.getMonth(),
+              now.getDate(),
+            );
+            query.createdAt = { $gte: lastYear };
+          }
+        }
 
-    if (search) {
-      const searchRegex = new RegExp(search, "i");
+        if (search) {
+          const searchRegex = new RegExp(search, "i");
 
-      // Look up tenants matching the search string
-      const { Tenant } = require("../tenant/tenant.model");
-      const matchingTenants = await Tenant.find({
-        $or: [{ name: searchRegex }, { domain: searchRegex }],
-      }).select("_id");
+          // Look up tenants matching the search string
+          const { Tenant } = require("../tenant/tenant.model");
+          const matchingTenants = await Tenant.find({
+            $or: [{ name: searchRegex }, { domain: searchRegex }],
+          }).select("_id").lean();
 
-      const tenantIds = matchingTenants.map((t: any) => t._id);
+          const tenantIds = matchingTenants.map((t: any) => t._id);
 
-      query.$or = [
-        { ticketId: searchRegex },
-        { subject: searchRegex },
-        { tenantId: { $in: tenantIds } },
-      ];
-    }
+          query.$or = [
+            { ticketId: searchRegex },
+            { subject: searchRegex },
+            { tenantId: { $in: tenantIds } },
+          ];
+        }
 
-    const skip = (page - 1) * limit;
+        const skip = (page - 1) * limit;
 
-    const [rawTickets, totalCount] = await Promise.all([
-      SupportTicket.find(query)
-        .populate("tenantId", "name domain slug")
-        .populate("affiliateId", "affiliateCode")
-        .populate("userId", "name email")
-        .sort({ updatedAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      SupportTicket.countDocuments(query),
-    ]);
+        const [rawTickets, totalCount] = await Promise.all([
+          SupportTicket.find(query)
+            .populate("tenantId", "name domain slug")
+            .populate("affiliateId", "affiliateCode")
+            .populate("userId", "name email")
+            .sort({ updatedAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+          SupportTicket.countDocuments(query),
+        ]);
 
-    const data = rawTickets.map((t: any) => {
-      if (!t.tenantId && (t.affiliateId || t.userId)) {
+        const data = rawTickets.map((t: any) => {
+          if (!t.tenantId && (t.affiliateId || t.userId)) {
+            return {
+              ...t,
+              tenantId: {
+                _id: t.affiliateId?._id || t.userId?._id,
+                name: `${t.userId?.name || "Affiliate Partner"} (Affiliate)`,
+                domain: t.affiliateId?.affiliateCode || t.userId?.email || "Affiliate Hub",
+              },
+            };
+          }
+          return t;
+        });
+
         return {
-          ...t,
-          tenantId: {
-            _id: t.affiliateId?._id || t.userId?._id,
-            name: `${t.userId?.name || "Affiliate Partner"} (Affiliate)`,
-            domain: t.affiliateId?.affiliateCode || t.userId?.email || "Affiliate Hub",
+          data,
+          pagination: {
+            totalCount,
+            totalPages: Math.ceil(totalCount / limit),
+            currentPage: page,
+            limit,
           },
         };
-      }
-      return t;
-    });
-
-    return {
-      data,
-      pagination: {
-        totalCount,
-        totalPages: Math.ceil(totalCount / limit),
-        currentPage: page,
-        limit,
       },
-    };
+      { ttlSeconds: 30 }
+    );
+
+    return value;
   },
 
   async getTicketStats(timeFilter = "all") {

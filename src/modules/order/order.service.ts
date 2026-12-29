@@ -18,6 +18,7 @@ import { normalizeBDPhone } from '../../utils/phoneHelper';
 import { BlockedPhoneService } from '../blockedPhone/blockedPhone.service';
 import { TenantCapiService } from '../analytics/tenantCapi.service';
 import { CouponService } from '../coupon/coupon.service';
+import { CacheInvalidation } from '../../services/cache/cache.invalidation';
 
 const generateUniqueOrderId = async (): Promise<string> => {
   let newOrderId = '';
@@ -726,6 +727,22 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
           }
         })
       );
+      const revertedIds = Array.from(
+        new Set(order.items.map((i: any) => i?.productId).filter(Boolean).map(String))
+      );
+      if (revertedIds.length > 0) {
+        setImmediate(async () => {
+          try {
+            const freshProducts = await Product.find({ _id: { $in: revertedIds }, tenantId })
+              .select('_id slug stock salesCount variants')
+              .lean();
+            await CacheInvalidation.syncProductStockInCache(String(tenantId), freshProducts as any[]);
+            await CacheInvalidation.invalidateProductListings(String(tenantId));
+          } catch (syncErr) {
+            console.error('Cache sync error after stock revert:', syncErr);
+          }
+        });
+      }
     } catch (e) {
       console.error("Error reverting product counts:", e);
     }
@@ -786,21 +803,31 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
         })
       );
 
-      // Notify merchant in background if any deducted product's stock dropped below 2 (0 or 1 remaining)
+      // Sync deducted stock directly into Redis product detail cache (0 extra storefront DB hits)
+      // and notify merchant in background if stock dropped below 2 (0 or 1 remaining)
       if (deductedProductIds.size > 0) {
         const orderRef = String(result._id).slice(-6).toUpperCase();
         const pidList = Array.from(deductedProductIds);
         setImmediate(async () => {
           try {
-            const [lowStockProducts, tenantAdmin] = await Promise.all([
+            const [freshProducts, tenantAdmin] = await Promise.all([
               Product.find({
                 _id: { $in: pidList },
-                stock: { $lt: 2 },
+                tenantId,
               })
-                .select('_id title sku stock')
+                .select('_id title slug sku stock salesCount variants')
                 .lean(),
               User.findOne({ tenantId, role: 'tenant_admin' }).select('_id').lean(),
             ]);
+
+            if (freshProducts.length > 0) {
+              await CacheInvalidation.syncProductStockInCache(String(tenantId), freshProducts as any[]);
+              if (freshProducts.some((p: any) => Number(p.stock ?? 0) <= 0)) {
+                await CacheInvalidation.invalidateProductListings(String(tenantId));
+              }
+            }
+
+            const lowStockProducts = freshProducts.filter((p: any) => Number(p.stock ?? 0) < 2);
 
             if (tenantAdmin && lowStockProducts.length > 0) {
               await Promise.all(

@@ -46,7 +46,10 @@ const updateOrder = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = (req as any).user.tenantId;
   const { id } = req.params;
   const result = await OrderService.updateOrder(id as string, req.body, tenantId);
-  void CacheInvalidation.invalidateProductListings(String(tenantId));
+  // Only invalidate product listings when stock changes (e.g., cancellation restores stock)
+  if (req.body?.status === 'cancelled') {
+    void CacheInvalidation.invalidateProductListings(String(tenantId));
+  }
   void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
   ApiResponse.sendSuccess(res, 200, 'Order updated successfully', result);
 });
@@ -55,7 +58,6 @@ const deleteOrder = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = (req as any).user.tenantId;
   const { id } = req.params;
   await OrderService.deleteOrder(id as string, tenantId);
-  void CacheInvalidation.invalidateProductListings(String(tenantId));
   void CacheInvalidation.invalidateMerchantDashboard(String(tenantId));
   ApiResponse.sendSuccess(res, 200, 'Order deleted successfully');
 });

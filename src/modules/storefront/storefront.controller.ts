@@ -455,13 +455,24 @@ const getProducts = asyncHandler(async (req: Request, res: Response) => {
           },
           { $sort: { inStockSort: -1, ...secondarySort } },
           { $skip: skip },
-          { $limit: limitNum }
+          { $limit: limitNum },
+          {
+            $project: {
+              description: 0,
+              longDescription: 0,
+              specifications: 0,
+              faq: 0,
+              metaDescription: 0,
+              metaKeywords: 0,
+            },
+          },
         ];
 
-        const [rawProducts, total] = await Promise.all([
-          Product.aggregate(pipeline),
-          Product.countDocuments(query),
-        ]);
+        const rawProducts = await Product.aggregate(pipeline);
+        const total =
+          pageNum === 1 && rawProducts.length < limitNum
+            ? rawProducts.length
+            : await Product.countDocuments(query);
 
         const products = await Product.populate(rawProducts, { path: "categoryId" });
         return {

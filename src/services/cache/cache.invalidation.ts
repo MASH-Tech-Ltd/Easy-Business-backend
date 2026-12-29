@@ -2,6 +2,7 @@ import { getRedisClient, withRedisTimeout } from '../../infrastructure/redis/red
 import { CacheGroup, recordCacheInvalidation } from '../../infrastructure/redis/redis.metrics';
 import { CacheKeys } from './cache.keys';
 import { CacheService } from './cache.service';
+import { CACHE_TTL } from './cache.ttl';
 
 /**
  * Safely deletes keys matching a prefix using SCAN (never KEYS *).
@@ -55,6 +56,55 @@ export const CacheInvalidation = {
       CacheService.bumpVersion(CacheKeys.storeProductVersion(storeId)),
     ]);
     recordCacheInvalidation('product', keys.length + 1);
+  },
+
+  /**
+   * Write-through update: updates stock, salesCount, and variants directly inside
+   * existing Redis product detail caches so single product pages show real-time stock
+   * with 0 extra MongoDB hits and without wiping unrelated product caches.
+   */
+  async syncProductStockInCache(
+    storeId: string,
+    products: Array<{
+      _id: any;
+      slug?: string;
+      stock?: number;
+      salesCount?: number;
+      variants?: any[];
+    }>
+  ): Promise<void> {
+    if (!storeId || !Array.isArray(products) || products.length === 0) return;
+
+    await Promise.all(
+      products.map(async (prod) => {
+        const pid = String(prod._id);
+        const candidateKeys = [CacheKeys.storeProductById(storeId, pid)];
+        if (prod.slug) {
+          candidateKeys.push(CacheKeys.storeProductBySlug(storeId, prod.slug));
+        }
+
+        await Promise.all(
+          candidateKeys.map(async (key) => {
+            const cached = await CacheService.get<any>(key, {
+              group: 'product',
+              silent: true,
+            });
+            if (!cached || cached.__notFound) return;
+
+            const updatedCache = {
+              ...cached,
+              stock: prod.stock,
+              ...(typeof prod.salesCount === 'number' ? { salesCount: prod.salesCount } : {}),
+              ...(Array.isArray(prod.variants) ? { variants: prod.variants } : {}),
+            };
+            await CacheService.set(key, updatedCache, {
+              group: 'product',
+              ttlSeconds: CACHE_TTL.PRODUCT_DETAIL,
+            });
+          })
+        );
+      })
+    );
   },
 
   async invalidateCategory(storeId: string, categoryId?: string): Promise<void> {
