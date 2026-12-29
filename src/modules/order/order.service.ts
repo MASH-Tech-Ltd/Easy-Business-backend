@@ -4,6 +4,8 @@ import CustomError from '../../helpers/CustomError';
 import { IOrder } from './order.interface';
 import { Customer } from '../customer/customer.model';
 import { Product } from '../product/product.model';
+import { LandingPage } from '../landingPage/landingPage.model';
+import { Courier } from '../courier/courier.model';
 import { Subscription } from '../subscription/subscription.model';
 import { getIO } from '../../socket';
 import { notificationService } from '../notification/notification.service';
@@ -38,7 +40,7 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
   try {
     // ── Step 1: Run phone block check, product lookup, and theme shipping lookup in parallel ──
     const productIds = payload.items.map((item: any) => item.productId);
-    const [isBlockedPhone, dbProducts, theme] = await Promise.all([
+    const [isBlockedPhone, dbProducts, dbLandingPages, theme] = await Promise.all([
       BlockedPhoneService.isPhoneBlockedForTenant(
         String(payload.tenantId),
         payload.customerPhone
@@ -46,6 +48,10 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
       Product.find(
         { _id: { $in: productIds }, tenantId: payload.tenantId },
         { _id: 1, discountedPrice: 1, originalPrice: 1, stock: 1, title: 1, hasVariants: 1, variants: 1 }
+      ).lean(),
+      LandingPage.find(
+        { _id: { $in: productIds }, tenantId: payload.tenantId, isPublished: true },
+        { _id: 1, title: 1, customPrice: 1, productId: 1, insideDhakaShipping: 1, outsideDhakaShipping: 1 }
       ).lean(),
       Theme.findOne({ tenantId: payload.tenantId })
         .select('shippingZones defaultShippingCost')
@@ -63,11 +69,22 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
     const productMap = new Map<string, any>(
       dbProducts.map((p: any) => [p._id.toString(), p])
     );
+    const landingPageMap = new Map<string, any>(
+      dbLandingPages.map((lp: any) => [lp._id.toString(), lp])
+    );
+    let isLandingPageOrder = (payload.note || '').startsWith('Landing Page:');
 
     // Override each item's price with the real DB value and reject unknown or out-of-stock products
     for (const item of payload.items as any[]) {
       const dbProduct = productMap.get(item.productId.toString());
       if (!dbProduct) {
+        const lp = landingPageMap.get(item.productId.toString());
+        if (lp) {
+          isLandingPageOrder = true;
+          item.title = lp.title || item.title;
+          item.price = Number(lp.customPrice ?? 0);
+          continue;
+        }
         console.error('DEBUG priceMap keys:', Array.from(productMap.keys()));
         console.error('DEBUG item.productId:', item.productId, typeof item.productId);
         console.error('DEBUG payload.tenantId:', payload.tenantId);
@@ -112,18 +129,29 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
       0
     );
 
-    // ── Step 3: Recalculate shipping from pre-fetched theme ──────────────────────
-    const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
-    const district = addressParts[addressParts.length - 2] || '';
-    const division = addressParts[addressParts.length - 1] || '';
-    const zones = theme?.shippingZones || [];
-    const defaultCost = theme?.defaultShippingCost ?? 120;
-    const { cost: trustedShippingCharge } = computeShipping(
-      division,
-      district,
-      zones as any[],
-      defaultCost
-    );
+    // ── Step 3: Recalculate shipping from Courier (for landing pages) or Theme ────
+    let trustedShippingCharge: number;
+    if (isLandingPageOrder) {
+      const courier = await Courier.findOne({ tenantId: payload.tenantId })
+        .select('insideDhaka outsideDhaka')
+        .lean();
+      const isInside = (payload.note || '').includes('ঢাকার ভেতরে');
+      trustedShippingCharge = isInside
+        ? Number(courier?.insideDhaka ?? 60)
+        : Number(courier?.outsideDhaka ?? 120);
+    } else {
+      const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
+      const district = addressParts[addressParts.length - 2] || '';
+      const division = addressParts[addressParts.length - 1] || '';
+      const zones = theme?.shippingZones || [];
+      const defaultCost = theme?.defaultShippingCost ?? 120;
+      trustedShippingCharge = computeShipping(
+        division,
+        district,
+        zones as any[],
+        defaultCost
+      ).cost;
+    }
 
     // ── Step 4: Validate & apply optional coupon on server-trusted totals ───────
     let finalDiscount = 0;
