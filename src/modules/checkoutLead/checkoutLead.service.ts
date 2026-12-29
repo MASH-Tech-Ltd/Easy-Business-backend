@@ -1,7 +1,7 @@
 import { CheckoutLead } from './checkoutLead.model';
 import { ICheckoutLead } from './checkoutLead.interface';
 import { Subscription } from '../subscription/subscription.model';
-import { syncSubscriptionAddonCredits } from '../subscription/subscription.service';
+import { syncSubscriptionAddonCredits, syncSubscriptionCache } from '../subscription/subscription.service';
 import CustomError from '../../helpers/CustomError';
 import { Types } from 'mongoose';
 
@@ -73,6 +73,7 @@ const trackLead = async (tenantId: string, payload: Partial<ICheckoutLead> & { l
     addonInfo.used = (addonInfo.freeUsed || 0) + (addonInfo.paidUsed || 0);
     subscription.markModified('purchasedAddons');
     await subscription.save();
+    syncSubscriptionCache(tenantId, { emitSocket: true });
   };
 
   // First try to match by leadId (so editing phone/email/name/address updates the exact same lead)

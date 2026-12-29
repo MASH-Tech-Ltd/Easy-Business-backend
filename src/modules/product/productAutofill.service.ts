@@ -6,6 +6,7 @@ import { GeminiService, GeminiType } from '../../services/ai/gemini.service';
 import { Category } from '../category/category.model';
 import { Addon } from '../addon/addon.model';
 import { Subscription } from '../subscription/subscription.model';
+import { syncSubscriptionCache } from '../subscription/subscription.service';
 import { AiUsage, AiGlobalStats } from './aiUsage.model';
 import { Tenant } from '../tenant/tenant.model';
 import { AiAutofillOutput, AutofillOutputLanguage, aiAutofillOutputSchema } from './productAutofill.validation';
@@ -729,7 +730,11 @@ ${trimmedText}
             ),
           ]
         : []),
-    ]).catch(() => {
+    ]).then(() => {
+      if (entitlement.mode === 'addon_daily' && entitlement.addonId) {
+        syncSubscriptionCache(tenantId, { emitSocket: true });
+      }
+    }).catch(() => {
       // Non-blocking metrics update
     });
 

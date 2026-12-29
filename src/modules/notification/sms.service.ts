@@ -6,6 +6,7 @@ import { isMerchantOnline } from '../../socket';
 import { Tenant } from '../tenant/tenant.model';
 import { User } from '../auth/auth.model';
 import { Subscription } from '../subscription/subscription.model';
+import { syncSubscriptionCache } from '../subscription/subscription.service';
 import { Addon } from '../addon/addon.model';
 import { Order } from '../order/order.model';
 import { SmsLog, SmsTriggerType } from './smsLog.model';
@@ -188,6 +189,7 @@ const notifyOfflineMerchantOnNewOrder = async (opts: {
       { _id: activeSub._id, 'purchasedAddons.addonId': matchedAddonId },
       { $inc: { 'purchasedAddons.$.used': 1, 'purchasedAddons.$.paidUsed': 1 } },
     ).catch((err) => console.error('[SMS] Failed to increment sms addon usage:', err));
+    syncSubscriptionCache(opts.tenantId, { emitSocket: true });
   }
 
   return { sent: log.status === 'sent', status: log.status, logId: log._id };
@@ -434,6 +436,7 @@ const sendOrderConfirmationSms = async (opts: {
       { _id: activeSub._id, 'purchasedAddons.addonId': (addonEntry as any).addonId },
       { $inc: { 'purchasedAddons.$.used': 1, 'purchasedAddons.$.paidUsed': 1 } },
     ).catch((err) => console.error('[SMS] Failed to increment sms addon usage:', err));
+    syncSubscriptionCache(opts.tenantId, { emitSocket: true });
   } else if (log.status === 'failed') {
     throw new CustomError(502, log.providerMessage || 'Failed to send SMS via gateway');
   }

@@ -9,7 +9,7 @@ import { SteadfastProvider } from "./providers/SteadfastProvider";
 import { RedxProvider } from "./providers/RedxProvider";
 import CustomError from "../../helpers/CustomError";
 import { Addon } from "../addon/addon.model";
-import { syncSubscriptionAddonCredits } from "../subscription/subscription.service";
+import { syncSubscriptionAddonCredits, syncSubscriptionCache } from "../subscription/subscription.service";
 
 const getCourierChargeByTenant = async (
   tenantId: string,
@@ -393,6 +393,7 @@ const forwardOrder = async (
       courierAddon.used = (courierAddon.freeUsed || 0) + (courierAddon.paidUsed || 0);
       subscription.markModified("purchasedAddons");
       await subscription.save();
+      syncSubscriptionCache(tenantId, { emitSocket: true });
     }
   }
 

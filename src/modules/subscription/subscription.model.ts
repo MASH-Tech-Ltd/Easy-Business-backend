@@ -53,4 +53,30 @@ subscriptionSchema.post('findOneAndUpdate', function (doc: any) {
   }
 });
 
+const invalidateFromQuery = async (ctx: any) => {
+  try {
+    const query = ctx.getQuery?.() || {};
+    if (query.tenantId) {
+      void CacheInvalidation.invalidateSubscription(String(query.tenantId));
+      return;
+    }
+    if (query._id) {
+      const doc = await ctx.model.findOne({ _id: query._id }).select('tenantId').lean();
+      if (doc?.tenantId) {
+        void CacheInvalidation.invalidateSubscription(String(doc.tenantId));
+      }
+    }
+  } catch {
+    // Non-blocking cache invalidation
+  }
+};
+
+subscriptionSchema.post('updateOne', function () {
+  void invalidateFromQuery(this);
+});
+
+subscriptionSchema.post('updateMany', function () {
+  void invalidateFromQuery(this);
+});
+
 export const Subscription = model<ISubscription>('Subscription', subscriptionSchema);

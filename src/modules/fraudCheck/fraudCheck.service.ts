@@ -1,6 +1,7 @@
 import { Order } from '../order/order.model';
 import { FraudCheck } from './fraudCheck.model';
 import { Subscription } from '../subscription/subscription.model';
+import { syncSubscriptionCache } from '../subscription/subscription.service';
 import CustomError from '../../helpers/CustomError';
 
 const checkFraud = async (orderId: string, tenantId: string, force: boolean = false) => {
@@ -98,6 +99,7 @@ const checkFraud = async (orderId: string, tenantId: string, force: boolean = fa
   // 5. Increment usage
   fraudAddon.used += 1;
   await subscription.save();
+  syncSubscriptionCache(tenantId, { emitSocket: true });
 
   return { ...existingCheck.toObject(), isCached: false };
 };

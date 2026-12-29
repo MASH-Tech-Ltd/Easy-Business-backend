@@ -47,6 +47,7 @@ const notifySubscriptionUpdate = async (
       CacheKeys.storeSubscription(tenantId),
       CacheKeys.storeStatus(tenantId),
     ]);
+    void syncSubscriptionCache(tenantId, { emitSocket: false });
   }
   try {
     const io = require('../../socket').getIO();
@@ -402,6 +403,55 @@ const getTenantSubscription = async (tenantId: string): Promise<ISubscription | 
     }
   );
   return value;
+};
+
+/**
+ * Non-blocking write-through Redis sync for a tenant's subscription & add-ons.
+ * Updates `store:<tenantId>:my-subscription` in Redis with fresh DB data and
+ * optionally notifies the merchant's socket room to refresh UI in real time.
+ */
+export const syncSubscriptionCache = (
+  tenantId?: string | null,
+  options: { emitSocket?: boolean } = {}
+): void => {
+  const tid = tenantId ? String(tenantId).trim() : '';
+  if (!tid) return;
+
+  setImmediate(async () => {
+    try {
+      const freshSub = await fetchTenantSubscriptionUncached(tid);
+      const mySubKey = CacheKeys.storeMySubscription(tid);
+
+      if (freshSub) {
+        await CacheService.set(mySubKey, freshSub, {
+          group: 'merchant_dashboard',
+          ttlSeconds: 300,
+        });
+      } else {
+        await CacheService.del(mySubKey);
+      }
+
+      await CacheService.delMany([
+        CacheKeys.storeMyExpiredSubscription(tid),
+        CacheKeys.storeSubscription(tid),
+        CacheKeys.storeStatus(tid),
+      ]);
+
+      if (options.emitSocket) {
+        try {
+          const io = require('../../socket').getIO();
+          const tenant = await Tenant.findById(tid).select('ownerId').lean();
+          if (tenant?.ownerId) {
+            io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
+          }
+        } catch {
+          // Non-blocking socket emit
+        }
+      }
+    } catch {
+      // Non-blocking cache sync
+    }
+  });
 };
 
 const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubscription | null> => {
@@ -1871,6 +1921,7 @@ const removeAddon = async (subscriptionId: string, addonId: string) => {
 export const SubscriptionService = {
   assignPackage,
   getTenantSubscription,
+  syncSubscriptionCache,
   requestPackage,
   approveSubscription,
   rejectSubscription,
