@@ -373,10 +373,22 @@ const forwardOrder = async (
   await order.save();
 
   // 6. Increment Usage (deduct free credits first, then paid credits)
-  const subscription = await Subscription.findOne({
-    tenantId,
-    status: "active",
-  }).populate("purchasedAddons.addonId");
+  const now = new Date();
+  const subscription =
+    (await Subscription.findOne({
+      tenantId,
+      status: "active",
+      startDate: { $lte: now },
+      endDate: { $gte: now },
+    })
+      .sort({ startDate: 1 })
+      .populate("purchasedAddons.addonId")) ||
+    (await Subscription.findOne({
+      tenantId,
+      status: "active",
+    })
+      .sort({ startDate: 1 })
+      .populate("purchasedAddons.addonId"));
   if (subscription && subscription.purchasedAddons) {
     await syncSubscriptionAddonCredits(subscription);
     const courierAddon = subscription.purchasedAddons.find(

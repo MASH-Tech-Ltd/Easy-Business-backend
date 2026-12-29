@@ -48,8 +48,20 @@ const trackLead = async (tenantId: string, payload: Partial<ICheckoutLead> & { l
         }
       : {}),
   };
-  // Check addon active status and limit
-  const subscription = await Subscription.findOne({ tenantId, status: 'active' }).populate('purchasedAddons.addonId');
+  // Check addon active status and limit (prefer current active subscription)
+  const now = new Date();
+  const subscription =
+    (await Subscription.findOne({
+      tenantId,
+      status: 'active',
+      startDate: { $lte: now },
+      endDate: { $gte: now },
+    })
+      .sort({ startDate: 1 })
+      .populate('purchasedAddons.addonId')) ||
+    (await Subscription.findOne({ tenantId, status: 'active' })
+      .sort({ startDate: 1 })
+      .populate('purchasedAddons.addonId'));
   if (!subscription || !subscription.purchasedAddons) return null; // Silently fail if no subscription
 
   // Ensure monthly free credits are in sync with current entitlement cycle

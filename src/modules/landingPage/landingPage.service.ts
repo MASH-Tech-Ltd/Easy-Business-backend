@@ -5,7 +5,7 @@ import { LandingPage, ILandingPage } from './landingPage.model';
 import { Product } from '../product/product.model';
 import { Tenant } from '../tenant/tenant.model';
 import { Courier } from '../courier/courier.model';
-import { Subscription } from '../subscription/subscription.model';
+import { SubscriptionService } from '../subscription/subscription.service';
 import { MediaService } from '../media/media.service';
 
 const normalizeMediaPath = (raw?: string | null): string => {
@@ -57,13 +57,7 @@ const LANDING_PAGES_ADDON_SLUG = 'landing_pages';
 const getQuotaForTenant = async (tenantId: string) => {
   const [used, subscription] = await Promise.all([
     LandingPage.countDocuments({ tenantId: new Types.ObjectId(tenantId) }),
-    Subscription.findOne({
-      tenantId: new Types.ObjectId(tenantId),
-      status: { $in: ['active', 'trial'] },
-    } as any)
-      .sort({ createdAt: -1 })
-      .populate('purchasedAddons.addonId')
-      .lean(),
+    SubscriptionService.getTenantSubscription(tenantId),
   ]);
 
   const now = new Date();

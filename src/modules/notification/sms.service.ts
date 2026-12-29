@@ -147,6 +147,7 @@ const notifyOfflineMerchantOnNewOrder = async (opts: {
     status: 'active',
     'purchasedAddons.addonId': { $in: smsAddonIds },
   })
+    .sort({ startDate: 1 })
     .select('_id purchasedAddons')
     .lean();
 
@@ -398,6 +399,7 @@ const sendOrderConfirmationSms = async (opts: {
     status: 'active',
     'purchasedAddons.addonId': { $in: smsAddonIds },
   })
+    .sort({ startDate: 1 })
     .select('_id purchasedAddons')
     .lean();
 

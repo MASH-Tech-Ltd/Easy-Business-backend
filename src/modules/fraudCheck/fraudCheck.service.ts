@@ -5,22 +5,34 @@ import { syncSubscriptionCache } from '../subscription/subscription.service';
 import CustomError from '../../helpers/CustomError';
 
 const checkFraud = async (orderId: string, tenantId: string, force: boolean = false) => {
-  // 1. Subscription check
-  const subscription = await Subscription.findOne({ tenantId, status: 'active' }).populate('purchasedAddons.addonId');
-  if (!subscription || !subscription.purchasedAddons) {
+  // 1. Subscription check (supports multiple active subscriptions e.g. current + queued renewal)
+  const activeSubs = await Subscription.find({ tenantId, status: 'active' })
+    .sort({ startDate: 1 })
+    .populate('purchasedAddons.addonId');
+
+  if (!activeSubs.length) {
     throw new CustomError(403, 'No active add-ons found for this subscription');
   }
 
-  const fraudAddon = subscription.purchasedAddons.find(
-    (pa: any) =>
-      (pa.addonId?.slug === 'fraud_check' ||
-        pa.addonId?.slug === 'fraud_check_basic' ||
-        pa.addonId?.slug === 'fraud_check_pro' ||
-        pa.addonId?.slug?.startsWith('fraud_check')) &&
-      pa.status === 'active'
-  );
+  let subscription: any = null;
+  let fraudAddon: any = null;
+  for (const sub of activeSubs) {
+    const matched = (sub.purchasedAddons || []).find(
+      (pa: any) =>
+        (pa.addonId?.slug === 'fraud_check' ||
+          pa.addonId?.slug === 'fraud_check_basic' ||
+          pa.addonId?.slug === 'fraud_check_pro' ||
+          pa.addonId?.slug?.startsWith('fraud_check')) &&
+        pa.status === 'active'
+    );
+    if (matched) {
+      subscription = sub;
+      fraudAddon = matched;
+      break;
+    }
+  }
 
-  if (!fraudAddon) {
+  if (!subscription || !fraudAddon) {
     throw new CustomError(403, 'Fraud check add-on is not active or purchased for this subscription');
   }
 

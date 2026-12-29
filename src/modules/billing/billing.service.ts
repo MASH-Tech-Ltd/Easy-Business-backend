@@ -475,11 +475,26 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
 
   // If this payment submission was for an addon, sync the purchasedAddons array in the tenant's Subscription
   if (submission.purpose === 'addon' && submission.tenantId && !resourcePurchaseId) {
+    const now = new Date();
     const subscriptions = await Subscription.find({
       tenantId: submission.tenantId,
-    }).populate('purchasedAddons.addonId');
+    })
+      .sort({ startDate: 1 })
+      .populate('purchasedAddons.addonId');
+
+    const currentActiveSub =
+      subscriptions.find(
+        (s: any) =>
+          s.status === 'active' &&
+          new Date(s.startDate) <= now &&
+          new Date(s.endDate) >= now
+      ) ||
+      subscriptions.find((s: any) => s.status === 'active') ||
+      null;
 
     let anyAddonMatched = false;
+    let activatedAddonDoc: any = null;
+    let activatedOnCurrentSub = false;
 
     for (const subscription of subscriptions) {
       if (!subscription.purchasedAddons) continue;
@@ -500,6 +515,12 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
 
         if (matchesName) {
           anyAddonMatched = true;
+          if (pa.addonId && typeof pa.addonId === 'object') {
+            activatedAddonDoc = pa.addonId;
+          }
+          if (currentActiveSub && String(subscription._id) === String(currentActiveSub._id)) {
+            activatedOnCurrentSub = true;
+          }
           if (status === 'approved') {
             pa.status = 'active';
             pa.isActive = true;
@@ -522,42 +543,42 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
       }
     }
 
-    // Fallback: if approved payment had no pending purchasedAddons entry yet, attach and activate it on the active subscription
-    if (status === 'approved' && !anyAddonMatched && submission.purposeTitle) {
-      const purposeTitleLower = submission.purposeTitle.trim().toLowerCase();
-      const allAddons = await Addon.find({ isActive: true }).lean();
-      const matchedAddon = allAddons.find((a: any) => {
-        const n = (a.name || '').trim().toLowerCase();
-        return n === purposeTitleLower || purposeTitleLower.includes(n) || n.includes(purposeTitleLower);
-      });
+    // Ensure an approved add-on is always active on the currently running subscription
+    // (even if it was previously pushed onto a queued renewal subscription or had no pending entry).
+    if (status === 'approved' && currentActiveSub && !activatedOnCurrentSub) {
+      let targetAddon = activatedAddonDoc;
+      if (!targetAddon && submission.purposeTitle) {
+        const purposeTitleLower = submission.purposeTitle.trim().toLowerCase();
+        const allAddons = await Addon.find({ isActive: true }).lean();
+        targetAddon = allAddons.find((a: any) => {
+          const n = (a.name || '').trim().toLowerCase();
+          return n === purposeTitleLower || purposeTitleLower.includes(n) || n.includes(purposeTitleLower);
+        });
+      }
 
-      if (matchedAddon) {
-        const now = new Date();
-        const activeSub =
-          (await Subscription.findOne({
-            tenantId: submission.tenantId,
-            status: 'active',
-            startDate: { $lte: now },
-            endDate: { $gte: now },
-          }).sort({ startDate: 1 })) ||
-          (await Subscription.findOne({
-            tenantId: submission.tenantId,
-            status: 'active',
-          }).sort({ endDate: -1 }));
-
-        if (activeSub) {
-          activeSub.purchasedAddons = activeSub.purchasedAddons || [];
-          activeSub.purchasedAddons.push({
-            addonId: matchedAddon._id as any,
-            limit: matchedAddon.defaultLimit || 50,
+      if (targetAddon) {
+        currentActiveSub.purchasedAddons = currentActiveSub.purchasedAddons || [];
+        const existingOnCurrent = (currentActiveSub.purchasedAddons as any[]).find(
+          (pa: any) => String(pa?.addonId?._id || pa?.addonId) === String(targetAddon._id)
+        );
+        if (existingOnCurrent) {
+          existingOnCurrent.status = 'active';
+          existingOnCurrent.isActive = true;
+          if (!existingOnCurrent.limit || existingOnCurrent.limit <= 0) {
+            existingOnCurrent.limit = targetAddon.defaultLimit || 50;
+          }
+        } else {
+          currentActiveSub.purchasedAddons.push({
+            addonId: targetAddon._id as any,
+            limit: targetAddon.defaultLimit || 50,
             used: 0,
             isActive: true,
             status: 'active',
             requestedAt: new Date(),
             approvedAt: new Date(),
           } as any);
-          await activeSub.save();
         }
+        await currentActiveSub.save();
       }
     }
   }

@@ -618,6 +618,23 @@ const fetchTenantSubscriptionUncached = async (tenantId: string): Promise<ISubsc
     ? sanitizeSub(futureSub)
     : null;
 
+  // Merge any active add-ons sitting on a queued active renewal subscription into the current view
+  // so newly approved add-ons are never hidden when a tenant has both a current and queued subscription.
+  if (validSub && queuedSub && queuedSub.status === 'active' && Array.isArray(queuedSub.purchasedAddons)) {
+    const currentAddons: any[] = Array.isArray(cleanTarget.purchasedAddons) ? [...cleanTarget.purchasedAddons] : [];
+    const currentAddonIds = new Set(
+      currentAddons.map((pa: any) => String(pa?.addonId?._id || pa?.addonId || ''))
+    );
+    for (const qpa of queuedSub.purchasedAddons) {
+      const qid = String(qpa?.addonId?._id || qpa?.addonId || '');
+      if (qid && qpa.status === 'active' && qpa.isActive === true && !currentAddonIds.has(qid)) {
+        currentAddons.push(qpa);
+        currentAddonIds.add(qid);
+      }
+    }
+    cleanTarget.purchasedAddons = currentAddons;
+  }
+
   if (!validSub && futureSub) {
     cleanTarget.isUpcomingOnly = true;
     cleanTarget.status = 'upcoming';
