@@ -150,6 +150,20 @@ export const allAddonDefinitions = [
     badge: 'All Plans',
     preserveAdminConfig: true,
   },
+  {
+    matchSlugs: ['landing_pages', 'landing-pages', 'landing_page'],
+    matchNames: ['Landing Pages', 'High-Converting Landing Pages'],
+    name: 'Landing Pages',
+    slug: 'landing_pages',
+    description: 'Create standalone high-converting product landing pages with 5 distinct templates, custom color palettes, and COD checkout.',
+    price: 199,
+    billingCycle: 'monthly',
+    defaultLimit: 3,
+    isActive: true,
+    applicablePlans: ['basic', 'standard', 'premium'],
+    badge: 'All Plans',
+    preserveAdminConfig: true,
+  },
 ];
 
 /**

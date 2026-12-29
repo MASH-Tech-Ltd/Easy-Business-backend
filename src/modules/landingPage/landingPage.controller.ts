@@ -11,8 +11,11 @@ import { LandingPageService } from './landingPage.service';
 
 const listLandingPages = asyncHandler(async (req: Request, res: Response) => {
   const tenantId = String((req as any).user.tenantId);
-  const data = await LandingPageService.listByTenant(tenantId);
-  ApiResponse.sendSuccess(res, 200, 'Landing pages retrieved successfully', data);
+  const [data, quota] = await Promise.all([
+    LandingPageService.listByTenant(tenantId),
+    LandingPageService.getQuotaForTenant(tenantId),
+  ]);
+  ApiResponse.sendSuccess(res, 200, 'Landing pages retrieved successfully', data, { quota });
 });
 
 const getLandingPageById = asyncHandler(async (req: Request, res: Response) => {

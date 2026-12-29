@@ -5,6 +5,50 @@ import { LandingPage, ILandingPage } from './landingPage.model';
 import { Product } from '../product/product.model';
 import { Tenant } from '../tenant/tenant.model';
 import { Courier } from '../courier/courier.model';
+import { Subscription } from '../subscription/subscription.model';
+
+const LANDING_PAGES_ADDON_SLUG = 'landing_pages';
+
+const getQuotaForTenant = async (tenantId: string) => {
+  const [used, subscription] = await Promise.all([
+    LandingPage.countDocuments({ tenantId: new Types.ObjectId(tenantId) }),
+    Subscription.findOne({
+      tenantId: new Types.ObjectId(tenantId),
+      status: { $in: ['active', 'trial'] },
+    } as any)
+      .sort({ createdAt: -1 })
+      .populate('purchasedAddons.addonId')
+      .lean(),
+  ]);
+
+  const now = new Date();
+  const purchased = (subscription?.purchasedAddons || []).find((pa: any) => {
+    const slug = pa?.addonId?.slug;
+    const notExpired = !pa?.endDate || new Date(pa.endDate) > now;
+    return slug === LANDING_PAGES_ADDON_SLUG && pa?.isActive === true && pa?.status === 'active' && notExpired;
+  });
+
+  if (!purchased) {
+    return {
+      hasAddon: false,
+      limit: 0,
+      used,
+      remaining: 0,
+    };
+  }
+
+  const limit = Math.max(
+    Number(purchased.limit) || 0,
+    Number((purchased.addonId as any)?.defaultLimit) || 3
+  );
+
+  return {
+    hasAddon: true,
+    limit,
+    used,
+    remaining: Math.max(0, limit - used),
+  };
+};
 
 function makeSlug(raw: string): string {
   const cleaned = slugify(raw || '', { lower: true, strict: true, trim: true })
@@ -49,6 +93,20 @@ const getByIdForTenant = async (tenantId: string, id: string) => {
 };
 
 const createForTenant = async (tenantId: string, payload: Partial<ILandingPage>) => {
+  const quota = await getQuotaForTenant(tenantId);
+  if (!quota.hasAddon) {
+    throw new CustomError(
+      403,
+      'Landing Pages add-on required (3 pages / ৳199 per month). Please purchase it from Subscription > Add-ons.'
+    );
+  }
+  if (quota.used >= quota.limit) {
+    throw new CustomError(
+      403,
+      `You have reached your Landing Pages limit (${quota.used}/${quota.limit}). Please extend your add-on limit in Subscription > Add-ons.`
+    );
+  }
+
   let product: any = null;
   if (payload.productId && String(payload.productId).trim()) {
     if (!Types.ObjectId.isValid(String(payload.productId))) {
@@ -228,6 +286,7 @@ const getPublicBySlug = async (tenantSlug: string, pageSlug: string) => {
 
 export const LandingPageService = {
   listByTenant,
+  getQuotaForTenant,
   getByIdForTenant,
   createForTenant,
   updateForTenant,

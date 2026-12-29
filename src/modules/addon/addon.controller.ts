@@ -91,6 +91,15 @@ const predefinedAddons = [
     billingCycle: "monthly",
     defaultLimit: 5,
     isActive: true,
+  },
+  {
+    name: "Landing Pages",
+    slug: "landing_pages",
+    description: "Create standalone high-converting product landing pages with 5 distinct templates, custom color palettes, and COD checkout.",
+    price: 199,
+    billingCycle: "monthly",
+    defaultLimit: 3,
+    isActive: true,
   }
 ];
 
