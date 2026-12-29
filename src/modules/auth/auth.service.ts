@@ -948,7 +948,7 @@ const requestChangePassword = async (userId: string, oldPassword: string) => {
     passwordResetExpires,
   });
 
-  const message = `<p>Your OTP to change your password is: <strong>${otp}</strong></p><p>This is valid for 10 minutes.</p>`;
+  const message = resetPasswordTemplate(otp, config.app.frontendUrl, 'change');
 
   try {
     await sendEmail(user.email, 'Password Change Request', message);
