@@ -8,6 +8,16 @@ import { Courier } from '../courier/courier.model';
 import { Subscription } from '../subscription/subscription.model';
 import { MediaService } from '../media/media.service';
 
+const normalizeMediaPath = (raw?: string | null): string => {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  try {
+    return new URL(s).pathname;
+  } catch {
+    return s;
+  }
+};
+
 const deleteUnusedImages = async (
   tenantId: string,
   urls: Array<string | undefined | null>,
@@ -20,7 +30,21 @@ const deleteUnusedImages = async (
 
   const tenant = await Tenant.findById(tenantId).select('logo').lean().catch(() => null);
   const storeLogo = typeof tenant?.logo === 'string' ? tenant.logo.trim() : '';
-  const safeToDelete = candidates.filter((url) => url !== storeLogo);
+  const storeLogoPath = normalizeMediaPath(storeLogo);
+
+  const safeToDelete: string[] = [];
+  for (const url of candidates) {
+    if (url === storeLogo || (storeLogoPath && normalizeMediaPath(url) === storeLogoPath)) {
+      continue;
+    }
+    const stillUsedByAnotherLp = await LandingPage.exists({
+      tenantId: new Types.ObjectId(tenantId),
+      $or: [{ heroImage: url }, { benefitsImage: url }, { logoUrl: url }],
+    }).catch(() => false);
+    if (!stillUsedByAnotherLp) {
+      safeToDelete.push(url);
+    }
+  }
   if (safeToDelete.length === 0) return;
 
   await MediaService.deleteImages(safeToDelete, { tenantId, reason }).catch((err: any) => {
