@@ -31,6 +31,7 @@ import { BlockedPhoneRoutes } from '../modules/blockedPhone/blockedPhone.route';
 import { MediaRoutes } from '../modules/media/media.route';
 import { ResourceRoutes } from '../modules/resource/resource.route';
 import { CouponRoutes } from '../modules/coupon/coupon.route';
+import { LandingPageRoutes } from '../modules/landingPage/landingPage.route';
 
 
 const router = Router();
@@ -159,6 +160,10 @@ const moduleRoutes = [
   {
     path: '/coupons',
     route: CouponRoutes,
+  },
+  {
+    path: '/landing-pages',
+    route: LandingPageRoutes,
   },
 ];
 

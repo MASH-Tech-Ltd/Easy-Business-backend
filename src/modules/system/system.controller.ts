@@ -4,8 +4,266 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import os from "os";
 import fs from "fs";
 import path from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import mongoose from "mongoose";
 import v8 from "v8";
+
+const execFileAsync = promisify(execFile);
+
+function describeProcess(comm: string, args: string): { serviceLabel: string; reason: string } {
+  const c = (comm || "").toLowerCase();
+  const a = (args || "").toLowerCase();
+
+  if (c.includes("mongod")) {
+    return {
+      serviceLabel: "MongoDB Database",
+      reason: "WiredTiger storage engine cache, active indexes & query working set",
+    };
+  }
+  if (c.includes("redis")) {
+    return {
+      serviceLabel: "Redis In-Memory Cache",
+      reason: "Cached API responses, tenant storefront data, sessions & BullMQ/rate-limit keys",
+    };
+  }
+  if (c.includes("nginx")) {
+    return {
+      serviceLabel: "Nginx Web Proxy",
+      reason: "SSL/TLS termination, reverse proxy worker buffers & static keepalive connections",
+    };
+  }
+  if (c.includes("pm2") || a.includes("pm2")) {
+    return {
+      serviceLabel: "PM2 Process Manager",
+      reason: "Process supervision, log streaming & cluster IPC management",
+    };
+  }
+  if (c.includes("next-server") || a.includes("next-server") || a.includes("next/dist") || a.includes("electronics-")) {
+    if (a.includes("electronics-tenant-app")) {
+      return {
+        serviceLabel: "Storefront (electronics-tenant-app)",
+        reason: "Next.js SSR storefront pages, tenant themes & landing pages",
+      };
+    }
+    if (a.includes("electronics-merchant-dashboard")) {
+      return {
+        serviceLabel: "Merchant Dashboard (electronics-merchant-dashboard)",
+        reason: "Merchant admin panel SSR & product/order management",
+      };
+    }
+    if (a.includes("electronics-super-dashboard")) {
+      return {
+        serviceLabel: "Super Admin Dashboard (electronics-super-dashboard)",
+        reason: "Platform admin panel & analytics server",
+      };
+    }
+    if (a.includes("electronics-affiliate-dashboard")) {
+      return {
+        serviceLabel: "Affiliate Dashboard (electronics-affiliate-dashboard)",
+        reason: "Affiliate partner portal & referral tracking",
+      };
+    }
+    return {
+      serviceLabel: "Next.js Frontend App",
+      reason: "SSR page rendering, React server cache & route bundles",
+    };
+  }
+  if (c === "node" || c.startsWith("node")) {
+    if (a.includes("electronics-backend") || a.includes("dist/server") || a.includes("server.ts")) {
+      return {
+        serviceLabel: "Backend API (electronics-backend)",
+        reason: "Express/Socket.IO connections, V8 heap, Mongoose models & Sharp image buffers",
+      };
+    }
+    return {
+      serviceLabel: "Node.js Service",
+      reason: "V8 JavaScript heap, module cache & active async I/O buffers",
+    };
+  }
+  if (c.includes("docker") || c.includes("containerd")) {
+    return {
+      serviceLabel: "Container Runtime",
+      reason: "Container daemon & isolated service supervision",
+    };
+  }
+  if (c.includes("systemd") || c.includes("journald")) {
+    return {
+      serviceLabel: "Linux System Daemon",
+      reason: "OS service management & system journal logging",
+    };
+  }
+  return {
+    serviceLabel: comm || "System Process",
+    reason: "OS / background service memory allocation",
+  };
+}
+
+async function getMemoryBreakdown(totalMemBytes: number, usedMemBytes: number, heap: NodeJS.MemoryUsage) {
+  const toMB = (bytes: number) => Number((Math.max(0, bytes) / 1024 / 1024).toFixed(2));
+  const pctOfTotal = (bytes: number) =>
+    totalMemBytes > 0 ? Number(((Math.max(0, bytes) / totalMemBytes) * 100).toFixed(1)) : 0;
+
+  let cachedOrBuffersBytes = 0;
+  let availableMemBytes = Math.max(0, totalMemBytes - usedMemBytes);
+  const topProcesses: Array<{
+    pid: number;
+    name: string;
+    serviceLabel: string;
+    reason: string;
+    rssMB: number;
+    percentOfTotal: number;
+  }> = [];
+
+  if (os.platform() === "linux") {
+    try {
+      const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
+      const getVal = (key: string) => {
+        const m = meminfo.match(new RegExp(`^${key}:\\s+(\\d+)\\s+kB`, "m"));
+        return m ? Number(m[1]) * 1024 : 0;
+      };
+      const memAvail = getVal("MemAvailable");
+      const buffers = getVal("Buffers");
+      const cached = getVal("Cached");
+      if (memAvail > 0) availableMemBytes = memAvail;
+      cachedOrBuffersBytes = buffers + cached;
+    } catch {
+      // ignore
+    }
+
+    try {
+      const { stdout } = await execFileAsync(
+        "ps",
+        ["-eo", "pid,comm,rss,args", "--sort=-rss"],
+        { timeout: 2000 }
+      );
+      const lines = stdout.trim().split("\n").slice(1, 13);
+      for (const line of lines) {
+        const match = line.trim().match(/^(\d+)\s+(\S+)\s+(\d+)\s*(.*)$/);
+        if (!match) continue;
+        const pid = Number(match[1] ?? 0);
+        const comm = match[2] ?? "process";
+        const rssBytes = Number(match[3] ?? 0) * 1024;
+        const args = match[4] ?? "";
+        const { serviceLabel, reason } = describeProcess(comm, args);
+        topProcesses.push({
+          pid,
+          name: comm,
+          serviceLabel,
+          reason,
+          rssMB: toMB(rssBytes),
+          percentOfTotal: pctOfTotal(rssBytes),
+        });
+      }
+    } catch {
+      // fallback below
+    }
+  } else if (os.platform() === "win32") {
+    try {
+      const { stdout } = await execFileAsync("tasklist", ["/FO", "CSV", "/NH"], { timeout: 2500 });
+      const parsed: Array<{ pid: number; comm: string; rssBytes: number }> = [];
+      for (const rawLine of stdout.trim().split(/\r?\n/)) {
+        const cols = rawLine.split('","').map((s) => s.replace(/^"|"$/g, ""));
+        if (cols.length < 5) continue;
+        const comm = cols[0] ?? "process";
+        const pid = Number(cols[1] ?? 0) || 0;
+        const memKB = Number((cols[4] ?? "").replace(/[^0-9]/g, "")) || 0;
+        if (memKB > 0) parsed.push({ pid, comm, rssBytes: memKB * 1024 });
+      }
+      parsed.sort((a, b) => b.rssBytes - a.rssBytes);
+      for (const item of parsed.slice(0, 10)) {
+        const { serviceLabel, reason } = describeProcess(item.comm, item.comm);
+        topProcesses.push({
+          pid: item.pid,
+          name: item.comm,
+          serviceLabel,
+          reason,
+          rssMB: toMB(item.rssBytes),
+          percentOfTotal: pctOfTotal(item.rssBytes),
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (topProcesses.length === 0) {
+    topProcesses.push({
+      pid: process.pid,
+      name: "node",
+      serviceLabel: "Backend API Server (Node.js)",
+      reason: "Express/Socket.IO connections, V8 heap, Mongoose models & image buffers",
+      rssMB: toMB(heap.rss),
+      percentOfTotal: pctOfTotal(heap.rss),
+    });
+  }
+
+  const heapFreeBytes = Math.max(0, heap.heapTotal - heap.heapUsed);
+  const codeAndStackBytes = Math.max(0, heap.rss - heap.heapTotal - heap.external);
+
+  const nodeBreakdown = [
+    {
+      key: "heapUsed",
+      label: "V8 Heap Used",
+      mb: toMB(heap.heapUsed),
+      percentOfRss: heap.rss > 0 ? Number(((heap.heapUsed / heap.rss) * 100).toFixed(1)) : 0,
+      percentOfSystem: pctOfTotal(heap.heapUsed),
+      reason: "Active JavaScript objects, Mongoose schemas, API payloads & in-memory caches",
+    },
+    {
+      key: "heapFree",
+      label: "V8 Heap Reserved (Free)",
+      mb: toMB(heapFreeBytes),
+      percentOfRss: heap.rss > 0 ? Number(((heapFreeBytes / heap.rss) * 100).toFixed(1)) : 0,
+      percentOfSystem: pctOfTotal(heapFreeBytes),
+      reason: "Pre-allocated V8 heap space ready for fast object allocation before GC",
+    },
+    {
+      key: "external",
+      label: "External C++ & Native",
+      mb: toMB(heap.external),
+      percentOfRss: heap.rss > 0 ? Number(((heap.external / heap.rss) * 100).toFixed(1)) : 0,
+      percentOfSystem: pctOfTotal(heap.external),
+      reason: "Sharp image processing, TLS/OpenSSL sockets & native C++ bindings",
+    },
+    {
+      key: "arrayBuffers",
+      label: "ArrayBuffers",
+      mb: toMB(heap.arrayBuffers),
+      percentOfRss: heap.rss > 0 ? Number(((heap.arrayBuffers / heap.rss) * 100).toFixed(1)) : 0,
+      percentOfSystem: pctOfTotal(heap.arrayBuffers),
+      reason: "Binary file uploads, WebP conversion buffers & stream chunks",
+    },
+    {
+      key: "codeAndStack",
+      label: "Code, JIT & Stacks",
+      mb: toMB(codeAndStackBytes),
+      percentOfRss: heap.rss > 0 ? Number(((codeAndStackBytes / heap.rss) * 100).toFixed(1)) : 0,
+      percentOfSystem: pctOfTotal(codeAndStackBytes),
+      reason: "Node.js binary, compiled V8 machine code & worker thread stacks",
+    },
+  ];
+
+  const topProcessTotalMB = Number(
+    topProcesses.reduce((sum, p) => sum + p.rssMB, 0).toFixed(2)
+  );
+  const actualUsedBytes = Math.max(0, totalMemBytes - availableMemBytes);
+
+  return {
+    totalMB: toMB(totalMemBytes),
+    usedMB: toMB(usedMemBytes),
+    activeUsedMB: toMB(actualUsedBytes),
+    activeUsedPercent: pctOfTotal(actualUsedBytes),
+    availableMB: toMB(availableMemBytes),
+    cachedOrBuffersMB: toMB(cachedOrBuffersBytes),
+    cachedOrBuffersPercent: pctOfTotal(cachedOrBuffersBytes),
+    topProcessTotalMB,
+    topProcesses,
+    nodeRssMB: toMB(heap.rss),
+    nodeRssPercentOfSystem: pctOfTotal(heap.rss),
+    nodeBreakdown,
+  };
+}
 import { SecurityLog, BlockedIp, VisitorLog } from "./security.model";
 import { GlobalSetting, DEFAULT_DEMO_VIDEOS } from "./globalSetting.model";
 import { Tenant } from "../tenant/tenant.model";
@@ -406,6 +664,8 @@ const getHealthStats = asyncHandler(async (req: Request, res: Response) => {
     console.warn("[Health] Failed to get disk space:", err.message);
   }
 
+  const memoryBreakdown = await getMemoryBreakdown(totalMem, usedMem, heap);
+
   const data = {
     osUptime: `${osDays}d ${osHours}h ${osMinutes}m`,
     processUptime: `${procDays}d ${procHours}h ${procMinutes}m`,
@@ -435,6 +695,7 @@ const getHealthStats = asyncHandler(async (req: Request, res: Response) => {
     externalMem: `${(heap.external / 1024 / 1024).toFixed(2)} MB`,
     arrayBuffers: `${(heap.arrayBuffers / 1024 / 1024).toFixed(2)} MB`,
     env: process.env.NODE_ENV || "development",
+    memoryBreakdown,
   };
   ApiResponse.sendSuccess(res, 200, "Health stats retrieved", data);
 });

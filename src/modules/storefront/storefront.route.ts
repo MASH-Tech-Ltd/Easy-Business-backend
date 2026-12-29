@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { StorefrontController } from './storefront.controller';
 import { TrackingController } from '../analytics/tracking.controller';
+import { LandingPageController } from '../landingPage/landingPage.controller';
 import { storefrontAuth } from '../../middlewares/storefrontAuth';
 import { storefrontPublicLimiter, searchLimiter } from '../../middleware/rateLimiter';
 
@@ -17,6 +18,7 @@ router.use(storefrontAuth);
 router.get('/:tenantSlug/status', storefrontPublicLimiter, StorefrontController.getStatus);
 router.get('/:tenantSlug/info', storefrontPublicLimiter, StorefrontController.getInfo);
 router.get('/:tenantSlug/theme', storefrontPublicLimiter, StorefrontController.getTheme);
+router.get('/:tenantSlug/landing-pages/:slug', storefrontPublicLimiter, LandingPageController.getPublicLandingPage);
 router.get('/:tenantSlug/categories', storefrontPublicLimiter, StorefrontController.getCategories);
 router.get('/:tenantSlug/brands', storefrontPublicLimiter, StorefrontController.getBrands);
 
