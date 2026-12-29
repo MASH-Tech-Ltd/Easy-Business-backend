@@ -54,37 +54,31 @@ export const renderMashEcoEmailLayout = (options: EmailLayoutOptions): string =>
   <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 20px 0;">
     <tr>
       <td align="center">
-        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 580px; width: 100%; background-color: #ffffff; border: 1px solid #e2e8f0; border-top: 3px solid #2563eb; border-radius: 8px; overflow: hidden;">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 580px; width: 100%; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
           
-          <!-- Minimalist Brand Bar -->
+          <!-- Single Clean Navy Blue Header -->
           <tr>
-            <td style="padding: 20px 20px 16px 20px; border-bottom: 1px solid #f1f5f9;">
-              <table width="100%" border="0" cellspacing="0" cellpadding="0">
+            <td style="background-color: #0f172a; padding: 22px 20px;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-bottom: 12px;">
                 <tr>
-                  <td style="font-size: 16px; font-weight: 700; letter-spacing: 0.3px; color: #0f172a;">
-                    MASH <span style="color: #2563eb;">ECO</span>
+                  <td style="font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: #ffffff;">
+                    MASH <span style="color: #38bdf8;">ECO</span>
                   </td>
                   ${
                     categoryLabel
-                      ? `<td align="right" style="font-size: 12px; font-weight: 500; color: #64748b;">
+                      ? `<td align="right" style="font-size: 12px; font-weight: 500; color: #94a3b8;">
                           ${categoryLabel}
                         </td>`
                       : ''
                   }
                 </tr>
               </table>
-            </td>
-          </tr>
-
-          <!-- Clean Document Title -->
-          <tr>
-            <td style="padding: 24px 20px 8px 20px;">
-              <h1 style="margin: 0 0 6px 0; color: #0f172a; font-size: 20px; font-weight: 700; line-height: 1.35;">
+              <h1 style="margin: 0 0 4px 0; color: #ffffff; font-size: 20px; font-weight: 700; line-height: 1.35;">
                 ${headerTitle}
               </h1>
               ${
                 headerSubtitle
-                  ? `<p style="margin: 0; color: #64748b; font-size: 14px; line-height: 1.55;">
+                  ? `<p style="margin: 0; color: #cbd5e1; font-size: 13px; line-height: 1.55;">
                       ${headerSubtitle}
                     </p>`
                   : ''
@@ -94,7 +88,7 @@ export const renderMashEcoEmailLayout = (options: EmailLayoutOptions): string =>
 
           <!-- Main Body -->
           <tr>
-            <td style="padding: 16px 20px 26px 20px;">
+            <td style="padding: 24px 20px;">
               ${bodyHtml}
             </td>
           </tr>
