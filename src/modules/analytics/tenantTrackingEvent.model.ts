@@ -38,7 +38,7 @@ export interface ITenantTrackingEvent extends Document {
   updatedAt: Date;
 }
 
-const NINETY_DAYS_IN_SECONDS = 90 * 24 * 60 * 60;
+const FIFTEEN_DAYS_IN_SECONDS = 15 * 24 * 60 * 60;
 
 const tenantTrackingEventSchema = new Schema<ITenantTrackingEvent>(
   {
@@ -86,7 +86,7 @@ const tenantTrackingEventSchema = new Schema<ITenantTrackingEvent>(
 // Compound index for idempotency per tenant
 tenantTrackingEventSchema.index({ tenantId: 1, eventName: 1, eventId: 1 }, { unique: true });
 tenantTrackingEventSchema.index({ tenantId: 1, createdAt: -1 });
-tenantTrackingEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: NINETY_DAYS_IN_SECONDS });
+tenantTrackingEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: FIFTEEN_DAYS_IN_SECONDS });
 
 export const TenantTrackingEvent = model<ITenantTrackingEvent>(
   'TenantTrackingEvent',

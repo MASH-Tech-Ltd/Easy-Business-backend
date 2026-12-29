@@ -19,6 +19,23 @@ import { BlockedPhoneService } from '../blockedPhone/blockedPhone.service';
 import { TenantCapiService } from '../analytics/tenantCapi.service';
 import { CouponService } from '../coupon/coupon.service';
 import { CacheInvalidation } from '../../services/cache/cache.invalidation';
+import { CheckoutLead } from '../checkoutLead/checkoutLead.model';
+
+const removeConvertedCheckoutLead = async (tenantId: any, rawPhone?: string) => {
+  const clean = (rawPhone || '').trim();
+  if (!tenantId || !clean) return;
+  const normalized = normalizeBDPhone(clean);
+  const phones = Array.from(
+    new Set(
+      [clean, normalized, normalized ? `88${normalized}` : '', normalized ? `+88${normalized}` : ''].filter(Boolean)
+    )
+  );
+  if (phones.length === 0) return;
+  await CheckoutLead.deleteMany({
+    tenantId,
+    customerPhone: { $in: phones },
+  });
+};
 
 const generateUniqueOrderId = async (): Promise<string> => {
   let newOrderId = '';
@@ -263,6 +280,7 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
           totalSpent: payload.totalPrice,
         });
       }
+      await removeConvertedCheckoutLead(payload.tenantId, payload.customerPhone);
     } catch (error) {
       console.error('Error tracking customer details:', error);
     }
@@ -536,6 +554,7 @@ const createManualOrder = async (
         totalSpent: finalTotalPrice,
       });
     }
+    await removeConvertedCheckoutLead(tenantId, cleanPhone || payload.customerPhone);
   } catch (error) {
     console.error('Error upserting customer on manual order:', error);
   }

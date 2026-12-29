@@ -46,6 +46,7 @@ const backupLogSchema = new Schema<IBackupLog>(
 );
 
 backupLogSchema.index({ timestamp: -1 });
+backupLogSchema.index({ timestamp: 1 }, { expireAfterSeconds: 15 * 24 * 60 * 60 });
 
 export const BackupLogModel: Model<IBackupLog> =
   mongoose.models.BackupLog || mongoose.model<IBackupLog>('BackupLog', backupLogSchema);

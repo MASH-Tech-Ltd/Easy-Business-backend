@@ -19,5 +19,6 @@ const fraudCheckSchema = new Schema<IFraudCheck>(
 
 // Index for quick lookup by phone number across the platform
 fraudCheckSchema.index({ customerPhone: 1 });
+fraudCheckSchema.index({ checkedAt: 1 }, { expireAfterSeconds: 15 * 24 * 60 * 60 });
 
 export const FraudCheck = model<IFraudCheck>('FraudCheck', fraudCheckSchema);

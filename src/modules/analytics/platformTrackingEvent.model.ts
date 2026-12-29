@@ -37,7 +37,7 @@ export interface IPlatformTrackingEvent extends Document {
   updatedAt: Date;
 }
 
-const NINETY_DAYS_IN_SECONDS = 90 * 24 * 60 * 60;
+const FIFTEEN_DAYS_IN_SECONDS = 15 * 24 * 60 * 60;
 
 const platformTrackingEventSchema = new Schema<IPlatformTrackingEvent>(
   {
@@ -82,7 +82,7 @@ const platformTrackingEventSchema = new Schema<IPlatformTrackingEvent>(
 );
 
 platformTrackingEventSchema.index({ eventName: 1, eventId: 1 }, { unique: true });
-platformTrackingEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: NINETY_DAYS_IN_SECONDS });
+platformTrackingEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: FIFTEEN_DAYS_IN_SECONDS });
 
 export const PlatformTrackingEvent = model<IPlatformTrackingEvent>(
   'PlatformTrackingEvent',
