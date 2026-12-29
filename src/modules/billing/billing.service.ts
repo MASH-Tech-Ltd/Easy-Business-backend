@@ -9,7 +9,7 @@ import { User } from '../auth/auth.model';
 import { paginationHelper } from '../../helpers/paginationHelper';
 import { ReferralService } from '../referral/referral.service';
 import { Package } from '../package/package.model';
-import { SubscriptionService } from '../subscription/subscription.service';
+import { SubscriptionService, syncSubscriptionCacheNow } from '../subscription/subscription.service';
 import { AffiliateCommissionService } from '../affiliate/services/commission.service';
 import { sendEmail } from '../../utils/sendEmail';
 import { paymentConfirmationTemplate } from '../../templates/paymentConfirmation';
@@ -479,6 +479,8 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
       tenantId: submission.tenantId,
     }).populate('purchasedAddons.addonId');
 
+    let anyAddonMatched = false;
+
     for (const subscription of subscriptions) {
       if (!subscription.purchasedAddons) continue;
       let modified = false;
@@ -497,11 +499,14 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
            addonIdStr === purposeTitleLower);
 
         if (matchesName) {
+          anyAddonMatched = true;
           if (status === 'approved') {
             pa.status = 'active';
             pa.isActive = true;
-            if (pa.used >= pa.limit && pa.limit > 0) {
-              const addonDoc: any = pa.addonId;
+            const addonDoc: any = pa.addonId;
+            if (!pa.limit || pa.limit <= 0) {
+              pa.limit = addonDoc?.defaultLimit || 50;
+            } else if (pa.used >= pa.limit) {
               pa.limit += addonDoc?.defaultLimit || 50;
             }
           } else if (status === 'rejected') {
@@ -514,6 +519,45 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
 
       if (modified) {
         await subscription.save();
+      }
+    }
+
+    // Fallback: if approved payment had no pending purchasedAddons entry yet, attach and activate it on the active subscription
+    if (status === 'approved' && !anyAddonMatched && submission.purposeTitle) {
+      const purposeTitleLower = submission.purposeTitle.trim().toLowerCase();
+      const allAddons = await Addon.find({ isActive: true }).lean();
+      const matchedAddon = allAddons.find((a: any) => {
+        const n = (a.name || '').trim().toLowerCase();
+        return n === purposeTitleLower || purposeTitleLower.includes(n) || n.includes(purposeTitleLower);
+      });
+
+      if (matchedAddon) {
+        const now = new Date();
+        const activeSub =
+          (await Subscription.findOne({
+            tenantId: submission.tenantId,
+            status: 'active',
+            startDate: { $lte: now },
+            endDate: { $gte: now },
+          }).sort({ startDate: 1 })) ||
+          (await Subscription.findOne({
+            tenantId: submission.tenantId,
+            status: 'active',
+          }).sort({ endDate: -1 }));
+
+        if (activeSub) {
+          activeSub.purchasedAddons = activeSub.purchasedAddons || [];
+          activeSub.purchasedAddons.push({
+            addonId: matchedAddon._id as any,
+            limit: matchedAddon.defaultLimit || 50,
+            used: 0,
+            isActive: true,
+            status: 'active',
+            requestedAt: new Date(),
+            approvedAt: new Date(),
+          } as any);
+          await activeSub.save();
+        }
       }
     }
   }
@@ -610,6 +654,11 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
     } catch (err) {
       console.error('Failed to auto-reject related subscription on payment rejection:', err);
     }
+  }
+
+  // Ensure Redis has fresh subscription & add-on state BEFORE socket events trigger merchant refetch
+  if (submission.tenantId) {
+    await syncSubscriptionCacheNow(String(submission.tenantId), { emitSocket: false });
   }
 
   // Dispatch notification & socket events in background so admin verification responds immediately

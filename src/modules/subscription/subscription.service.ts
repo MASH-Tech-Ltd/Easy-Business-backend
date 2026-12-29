@@ -41,13 +41,7 @@ const notifySubscriptionUpdate = async (
   void CacheInvalidation.invalidateAdminAddonRequests();
   void CacheInvalidation.invalidateAdminTenants();
   if (tenantId) {
-    void CacheService.delMany([
-      CacheKeys.storeMySubscription(tenantId),
-      CacheKeys.storeMyExpiredSubscription(tenantId),
-      CacheKeys.storeSubscription(tenantId),
-      CacheKeys.storeStatus(tenantId),
-    ]);
-    void syncSubscriptionCache(tenantId, { emitSocket: false });
+    await syncSubscriptionCacheNow(tenantId, { emitSocket: false });
   }
   try {
     const io = require('../../socket').getIO();
@@ -406,51 +400,60 @@ const getTenantSubscription = async (tenantId: string): Promise<ISubscription | 
 };
 
 /**
- * Non-blocking write-through Redis sync for a tenant's subscription & add-ons.
+ * Write-through Redis sync for a tenant's subscription & add-ons.
  * Updates `store:<tenantId>:my-subscription` in Redis with fresh DB data and
  * optionally notifies the merchant's socket room to refresh UI in real time.
  */
+export const syncSubscriptionCacheNow = async (
+  tenantId?: string | null,
+  options: { emitSocket?: boolean } = {}
+): Promise<void> => {
+  const tid = tenantId ? String(tenantId).trim() : '';
+  if (!tid) return;
+
+  try {
+    const freshSub = await fetchTenantSubscriptionUncached(tid);
+    const mySubKey = CacheKeys.storeMySubscription(tid);
+
+    if (freshSub) {
+      await CacheService.set(mySubKey, freshSub, {
+        group: 'merchant_dashboard',
+        ttlSeconds: 300,
+      });
+    } else {
+      await CacheService.del(mySubKey);
+    }
+
+    await CacheService.delMany([
+      CacheKeys.storeMyExpiredSubscription(tid),
+      CacheKeys.storeSubscription(tid),
+      CacheKeys.storeStatus(tid),
+    ]);
+
+    if (options.emitSocket) {
+      try {
+        const io = require('../../socket').getIO();
+        const tenant = await Tenant.findById(tid).select('ownerId').lean();
+        if (tenant?.ownerId) {
+          io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
+        }
+      } catch {
+        // Non-blocking socket emit
+      }
+    }
+  } catch {
+    // Non-blocking cache sync
+  }
+};
+
 export const syncSubscriptionCache = (
   tenantId?: string | null,
   options: { emitSocket?: boolean } = {}
 ): void => {
   const tid = tenantId ? String(tenantId).trim() : '';
   if (!tid) return;
-
-  setImmediate(async () => {
-    try {
-      const freshSub = await fetchTenantSubscriptionUncached(tid);
-      const mySubKey = CacheKeys.storeMySubscription(tid);
-
-      if (freshSub) {
-        await CacheService.set(mySubKey, freshSub, {
-          group: 'merchant_dashboard',
-          ttlSeconds: 300,
-        });
-      } else {
-        await CacheService.del(mySubKey);
-      }
-
-      await CacheService.delMany([
-        CacheKeys.storeMyExpiredSubscription(tid),
-        CacheKeys.storeSubscription(tid),
-        CacheKeys.storeStatus(tid),
-      ]);
-
-      if (options.emitSocket) {
-        try {
-          const io = require('../../socket').getIO();
-          const tenant = await Tenant.findById(tid).select('ownerId').lean();
-          if (tenant?.ownerId) {
-            io.to('user_' + tenant.ownerId.toString()).emit('refresh_subscriptions');
-          }
-        } catch {
-          // Non-blocking socket emit
-        }
-      }
-    } catch {
-      // Non-blocking cache sync
-    }
+  setImmediate(() => {
+    void syncSubscriptionCacheNow(tid, options);
   });
 };
 
@@ -1247,7 +1250,22 @@ const deleteSubscription = async (subscriptionId: string): Promise<void> => {
 };
 
 const purchaseAddon = async (tenantId: string, payload: { addonId: string }): Promise<ISubscription> => {
-  const subscription = await Subscription.findOne({ tenantId, status: 'active' }).populate('packageId');
+  const now = new Date();
+  let subscription = await Subscription.findOne({
+    tenantId,
+    status: 'active',
+    startDate: { $lte: now },
+    endDate: { $gte: now },
+  })
+    .sort({ startDate: 1 })
+    .populate('packageId');
+
+  if (!subscription) {
+    subscription = await Subscription.findOne({ tenantId, status: 'active' })
+      .sort({ endDate: -1 })
+      .populate('packageId');
+  }
+
   if (!subscription) {
     throw new CustomError(404, 'Active subscription not found for this tenant');
   }
@@ -1289,6 +1307,7 @@ const purchaseAddon = async (tenantId: string, payload: { addonId: string }): Pr
       existing.requestedAt = new Date();
       
       await subscription.save();
+      await syncSubscriptionCacheNow(String(tenantId), { emitSocket: false });
       return subscription;
     } else if (existing.status === 'active' && existing.used >= existing.limit && existing.limit > 0) {
       existing.status = 'pending';
@@ -1296,6 +1315,7 @@ const purchaseAddon = async (tenantId: string, payload: { addonId: string }): Pr
       existing.requestedAt = new Date();
       
       await subscription.save();
+      await syncSubscriptionCacheNow(String(tenantId), { emitSocket: false });
       return subscription;
     } else if (existing.status === 'pending') {
       throw new CustomError(400, 'Addon request is already pending approval');
@@ -1314,6 +1334,7 @@ const purchaseAddon = async (tenantId: string, payload: { addonId: string }): Pr
   });
 
   await subscription.save();
+  await syncSubscriptionCacheNow(String(tenantId), { emitSocket: false });
 
   // Dispatch notifications & socket updates in the background so API responds immediately
   setImmediate(async () => {

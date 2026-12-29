@@ -6,7 +6,7 @@ import { GeminiService, GeminiType } from '../../services/ai/gemini.service';
 import { Category } from '../category/category.model';
 import { Addon } from '../addon/addon.model';
 import { Subscription } from '../subscription/subscription.model';
-import { syncSubscriptionCache } from '../subscription/subscription.service';
+import { SubscriptionService, syncSubscriptionCache } from '../subscription/subscription.service';
 import { AiUsage, AiGlobalStats } from './aiUsage.model';
 import { Tenant } from '../tenant/tenant.model';
 import { AiAutofillOutput, AutofillOutputLanguage, aiAutofillOutputSchema } from './productAutofill.validation';
@@ -124,15 +124,9 @@ const resolveAddonEntitlement = async (
     };
   }
 
-  const subscription = await Subscription.findOne({
-    tenantId: new Types.ObjectId(tenantId),
-    status: 'active',
-  })
-    .populate('packageId', 'name')
-    .populate('purchasedAddons.addonId')
-    .lean();
+  const subscription: any = await SubscriptionService.getTenantSubscription(tenantId);
 
-  if (!subscription) {
+  if (!subscription || subscription.status !== 'active') {
     return {
       enabled: false,
       mode: 'addon_daily',
