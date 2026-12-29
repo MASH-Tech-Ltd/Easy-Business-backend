@@ -12,6 +12,7 @@ const platformPaymentSubmissionSchema = new Schema<IPlatformPaymentSubmission>(
     senderNumber: { type: String, required: true },
     transactionId: { type: String, required: true, trim: true },
     status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+    approvedAt: { type: Date },
     note: { type: String },
     adminFeedback: { type: String },
     confirmationEmailSentCount: { type: Number, default: 0 },

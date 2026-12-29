@@ -21,6 +21,7 @@ export interface IPlatformPaymentSubmission extends Document {
   senderNumber: string;
   transactionId: string;
   status: 'pending' | 'approved' | 'rejected';
+  approvedAt?: Date;
   note?: string;
   adminFeedback?: string;
   confirmationEmailSentCount?: number;

@@ -29,10 +29,12 @@ export const paymentConfirmationTemplate = (data: PaymentConfirmationEmailData):
   const recipientName = ownerName && ownerName.trim() ? ownerName.trim() : storeName || 'সম্মানিত মার্চেন্ট';
   const formattedDate = approvalDate
     ? new Date(approvalDate).toLocaleString('en-US', {
+        timeZone: 'Asia/Dhaka',
         dateStyle: 'medium',
         timeStyle: 'short',
       })
     : new Date().toLocaleString('en-US', {
+        timeZone: 'Asia/Dhaka',
         dateStyle: 'medium',
         timeStyle: 'short',
       });

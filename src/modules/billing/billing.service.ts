@@ -457,6 +457,9 @@ const verifyPaymentSubmission = async (id: string, status: 'approved' | 'rejecte
   if (!submission) throw new CustomError(404, 'Payment submission not found');
 
   submission.status = status;
+  if (status === 'approved') {
+    submission.approvedAt = submission.approvedAt || new Date();
+  }
   if (adminFeedback) submission.adminFeedback = adminFeedback;
   await submission.save();
 
@@ -738,7 +741,7 @@ const sendPaymentConfirmationEmail = async (id: string) => {
     provider: submission.provider,
     senderNumber: submission.senderNumber,
     transactionId: submission.transactionId,
-    approvalDate: submission.updatedAt || submission.createdAt,
+    approvalDate: submission.approvedAt || submission.updatedAt || submission.createdAt,
     adminFeedback: submission.adminFeedback,
   });
 
