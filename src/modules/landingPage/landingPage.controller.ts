@@ -91,6 +91,13 @@ function queueBackgroundLandingUploads(
 
   setImmediate(async () => {
     try {
+      const existingDoc = await LandingPage.findOne({
+        _id: new Types.ObjectId(landingPageId),
+        tenantId: new Types.ObjectId(tenantId),
+      })
+        .select('heroImage benefitsImage logoUrl')
+        .lean();
+
       const updates: Record<string, string> = {};
       await Promise.all(
         jobs.map(async (job) => {
@@ -106,6 +113,18 @@ function queueBackgroundLandingUploads(
         { _id: new Types.ObjectId(landingPageId), tenantId: new Types.ObjectId(tenantId) },
         { $set: updates }
       );
+
+      if (existingDoc) {
+        const oldUrls = Object.entries(updates)
+          .map(([field, newUrl]) => {
+            const prev = (existingDoc as any)[field];
+            return typeof prev === 'string' && prev && prev !== newUrl ? prev : '';
+          })
+          .filter(Boolean);
+        if (oldUrls.length > 0) {
+          void LandingPageService.deleteUnusedImages(tenantId, oldUrls, 'landing_page_image_replace');
+        }
+      }
 
       try {
         const io = getIO();
@@ -187,10 +206,22 @@ const uploadLandingImage = asyncHandler(async (req: Request, res: Response) => {
         Types.ObjectId.isValid(landingPageId) &&
         ALLOWED_IMAGE_FIELDS.has(field)
       ) {
+        const existingDoc = await LandingPage.findOne({
+          _id: new Types.ObjectId(landingPageId),
+          tenantId: new Types.ObjectId(tenantId),
+        })
+          .select('heroImage benefitsImage logoUrl')
+          .lean();
+
         await LandingPage.updateOne(
           { _id: new Types.ObjectId(landingPageId), tenantId: new Types.ObjectId(tenantId) },
           { $set: { [field]: result.secure_url } }
         );
+
+        const prevUrl = existingDoc ? (existingDoc as any)[field] : '';
+        if (typeof prevUrl === 'string' && prevUrl && prevUrl !== result.secure_url) {
+          void LandingPageService.deleteUnusedImages(tenantId, [prevUrl], 'landing_page_image_replace');
+        }
       }
 
       try {

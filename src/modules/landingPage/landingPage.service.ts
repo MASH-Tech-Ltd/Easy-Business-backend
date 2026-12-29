@@ -6,6 +6,27 @@ import { Product } from '../product/product.model';
 import { Tenant } from '../tenant/tenant.model';
 import { Courier } from '../courier/courier.model';
 import { Subscription } from '../subscription/subscription.model';
+import { MediaService } from '../media/media.service';
+
+const deleteUnusedImages = async (
+  tenantId: string,
+  urls: Array<string | undefined | null>,
+  reason: string
+) => {
+  const candidates = Array.from(
+    new Set(urls.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean))
+  );
+  if (candidates.length === 0) return;
+
+  const tenant = await Tenant.findById(tenantId).select('logo').lean().catch(() => null);
+  const storeLogo = typeof tenant?.logo === 'string' ? tenant.logo.trim() : '';
+  const safeToDelete = candidates.filter((url) => url !== storeLogo);
+  if (safeToDelete.length === 0) return;
+
+  await MediaService.deleteImages(safeToDelete, { tenantId, reason }).catch((err: any) => {
+    console.warn(`[LandingPage] Failed to delete media (${reason}):`, err?.message);
+  });
+};
 
 const LANDING_PAGES_ADDON_SLUG = 'landing_pages';
 
@@ -185,6 +206,18 @@ const updateForTenant = async (tenantId: string, id: string, payload: Partial<IL
     .populate('productId', 'title slug images originalPrice discountedPrice stock')
     .lean();
 
+  const replacedUrls: string[] = [];
+  for (const field of ['heroImage', 'benefitsImage', 'logoUrl'] as const) {
+    const oldVal = typeof existing[field] === 'string' ? existing[field].trim() : '';
+    const newVal = typeof nextPayload[field] === 'string' ? nextPayload[field].trim() : undefined;
+    if (oldVal && newVal !== undefined && newVal !== oldVal) {
+      replacedUrls.push(oldVal);
+    }
+  }
+  if (replacedUrls.length > 0) {
+    void deleteUnusedImages(tenantId, replacedUrls, 'landing_page_update');
+  }
+
   return updated;
 };
 
@@ -199,6 +232,13 @@ const deleteForTenant = async (tenantId: string, id: string) => {
   if (!deleted) {
     throw new CustomError(404, 'Landing page not found');
   }
+
+  void deleteUnusedImages(
+    tenantId,
+    [deleted.heroImage, deleted.benefitsImage, deleted.logoUrl],
+    'landing_page_delete'
+  );
+
   return deleted;
 };
 
@@ -291,5 +331,6 @@ export const LandingPageService = {
   createForTenant,
   updateForTenant,
   deleteForTenant,
+  deleteUnusedImages,
   getPublicBySlug,
 };
