@@ -15,7 +15,15 @@ export const trackLeadValidation = z.object({
     leadId: z.string().trim().max(64).optional(),
     firstName: z.string().trim().max(120).optional(),
     lastName: z.string().trim().max(120).optional(),
-    phone: z.string().trim().max(30).optional(),
+    phone: z
+      .string()
+      .trim()
+      .max(30)
+      .refine(
+        (val) => /^(?:\+?88|88)?01[3-9]\d{8}$/.test(val.replace(/[\s\-\(\)]/g, '')),
+        { message: 'Please provide a valid 11-digit BD mobile number (e.g. 01712345678)' }
+      )
+      .optional(),
     email: z.string().trim().max(120).optional(),
     address: z.string().trim().max(500).optional(),
     division: z.string().trim().max(100).optional(),

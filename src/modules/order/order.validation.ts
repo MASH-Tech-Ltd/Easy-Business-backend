@@ -3,7 +3,18 @@ import { z } from 'zod';
 export const createOrderValidation = z.object({
   body: z.object({
     customerName: z.string({ message: 'Customer name is required' }).min(1, 'Customer name cannot be empty'),
-    customerPhone: z.string({ message: 'Customer phone is required' }).min(1, 'Customer phone cannot be empty'),
+    customerPhone: z
+      .string({ message: 'Customer phone is required' })
+      .trim()
+      .min(1, 'Customer phone cannot be empty')
+      .transform((val) => val.replace(/[\s\-\(\)]/g, ''))
+      .refine((val) => /^(?:\+?88|88)?01[3-9]\d{8}$/.test(val), {
+        message: 'Please enter a valid 11-digit BD mobile number (e.g. 01712345678)',
+      })
+      .transform((val) => {
+        const m = val.match(/^(?:\+?88|88)?(01[3-9]\d{8})$/);
+        return m ? m[1] : val;
+      }),
     shippingAddress: z.string({ message: 'Shipping address is required' }).min(1, 'Shipping address cannot be empty'),
     note: z.string().optional(),
     items: z
