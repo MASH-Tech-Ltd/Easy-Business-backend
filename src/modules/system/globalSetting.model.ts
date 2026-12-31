@@ -268,6 +268,7 @@ export interface IGlobalSettings extends Document {
     'design-05'?: string;
     'design-06'?: string;
     'design-07'?: string;
+    'design-08'?: string;
     [key: string]: string | undefined;
   };
   couriers: {
@@ -352,6 +353,7 @@ const globalSettingsSchema = new Schema<IGlobalSettings>(
       'design-05': { type: String, default: '' },
       'design-06': { type: String, default: '' },
       'design-07': { type: String, default: '' },
+      'design-08': { type: String, default: '' },
     },
     couriers: {
       type: [
