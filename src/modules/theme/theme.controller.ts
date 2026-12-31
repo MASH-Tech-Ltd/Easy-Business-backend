@@ -218,6 +218,7 @@ const getThemePreviews = asyncHandler(async (req: Request, res: Response) => {
     'design-04': '',
     'design-05': '',
     'design-06': '',
+    'design-07': '',
   };
   ApiResponse.sendSuccess(res, 200, 'Theme preview links retrieved', themePreviews);
 });
