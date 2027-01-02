@@ -72,7 +72,7 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
         { _id: 1, title: 1, customPrice: 1, productId: 1, insideDhakaShipping: 1, outsideDhakaShipping: 1 }
       ).lean(),
       Theme.findOne({ tenantId: payload.tenantId })
-        .select('shippingZones defaultShippingCost')
+        .select('shippingZones defaultShippingCost postOfficeDelivery')
         .lean(),
     ]);
 
@@ -157,7 +157,27 @@ const createOrder = async (payload: IOrder): Promise<IOrder> => {
       trustedShippingCharge = isInside
         ? Number(courier?.insideDhaka ?? 60)
         : Number(courier?.outsideDhaka ?? 120);
+    } else if (
+      payload.deliveryMethod === 'post_office' &&
+      theme?.postOfficeDelivery?.enabled
+    ) {
+      trustedShippingCharge = Math.max(
+        0,
+        Math.round(Number(theme.postOfficeDelivery.cost ?? 60))
+      );
+      payload.deliveryMethod = 'post_office';
+      const cleanPostOffice =
+        typeof payload.postOfficeName === 'string'
+          ? payload.postOfficeName.trim().slice(0, 120)
+          : '';
+      if (cleanPostOffice) {
+        payload.postOfficeName = cleanPostOffice;
+      } else {
+        delete payload.postOfficeName;
+      }
     } else {
+      payload.deliveryMethod = 'standard';
+      delete payload.postOfficeName;
       const addressParts = (payload.shippingAddress || '').split(',').map((p: string) => p.trim());
       const district = addressParts[addressParts.length - 2] || '';
       const division = addressParts[addressParts.length - 1] || '';
@@ -769,6 +789,12 @@ const updateOrder = async (id: string, payload: Partial<IOrder>, tenantId: strin
 
   if (newStatus === 'confirmed' && oldStatus !== 'confirmed') {
     payload.confirmedAt = new Date();
+  }
+
+  if (payload.deliveryMethod === 'standard') {
+    payload.postOfficeName = '';
+  } else if (typeof payload.postOfficeName === 'string') {
+    payload.postOfficeName = payload.postOfficeName.trim().slice(0, 120);
   }
 
   // Perform the update

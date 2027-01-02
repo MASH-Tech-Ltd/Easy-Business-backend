@@ -96,6 +96,11 @@ export interface ITheme extends Document {
   };
   shippingZones?: IShippingZone[];
   defaultShippingCost?: number;
+  postOfficeDelivery?: {
+    enabled: boolean;
+    cost: number;
+    label?: string;
+  };
 }
 
 const footerSchema = new Schema<IFooterSetting>({
@@ -202,6 +207,11 @@ const themeSchema = new Schema<ITheme>(
       default: [],
     },
     defaultShippingCost: { type: Number, default: 120 },
+    postOfficeDelivery: {
+      enabled: { type: Boolean, default: false },
+      cost: { type: Number, default: 60 },
+      label: { type: String, default: 'ডাক বিভাগ / পোস্ট অফিস' },
+    },
   },
   { timestamps: true }
 );

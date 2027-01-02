@@ -37,6 +37,8 @@ export interface IOrder extends Document {
   couponId?: Types.ObjectId | string;
   couponCode?: string;
   shippingCharge: number;
+  deliveryMethod?: 'standard' | 'post_office';
+  postOfficeName?: string;
   totalPrice: number;
   isDeliveryChargePaid?: boolean;
   paymentStatus: 'unpaid' | 'paid' | 'failed' | 'refunded';

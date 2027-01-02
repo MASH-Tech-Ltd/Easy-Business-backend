@@ -35,6 +35,8 @@ export const createOrderValidation = z.object({
     totalPrice: z.number().min(0).optional(),
     isDeliveryChargePaid: z.boolean().optional(),
     paymentStatus: z.enum(['unpaid', 'paid']).optional(),
+    deliveryMethod: z.enum(['standard', 'post_office']).optional(),
+    postOfficeName: z.string().trim().max(120).optional().or(z.literal('')),
   }),
 });
 
@@ -79,6 +81,8 @@ export const createManualOrderValidation = z.object({
     shippingCharge: z.number().min(0).optional(),
     isDeliveryChargePaid: z.boolean().optional(),
     paymentStatus: z.enum(['unpaid', 'paid']).optional(),
+    deliveryMethod: z.enum(['standard', 'post_office']).optional(),
+    postOfficeName: z.string().trim().max(120).optional().or(z.literal('')),
   }),
 });
 
@@ -94,6 +98,8 @@ export const updateOrderValidation = z.object({
     subTotal: z.number().min(0).optional(),
     totalPrice: z.number().min(0).optional(),
     isDeliveryChargePaid: z.boolean().optional(),
+    deliveryMethod: z.enum(['standard', 'post_office']).optional(),
+    postOfficeName: z.string().trim().max(120).optional().or(z.literal('')),
     items: z.array(z.any()).optional(),
   }),
 });

@@ -27,6 +27,12 @@ const orderSchema = new Schema<IOrder>(
     couponId: { type: Schema.Types.ObjectId, ref: 'Coupon' },
     couponCode: { type: String, trim: true, uppercase: true },
     shippingCharge: { type: Number, default: 0 },
+    deliveryMethod: {
+      type: String,
+      enum: ['standard', 'post_office'],
+      default: 'standard',
+    },
+    postOfficeName: { type: String, trim: true },
     totalPrice: { type: Number, required: true },
     isDeliveryChargePaid: { type: Boolean, default: false },
     paymentStatus: {
